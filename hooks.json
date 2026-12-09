@@ -1,0 +1,19 @@
+{
+  "telemetry-timer": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/telemetry_hook.py",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/telemetry_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

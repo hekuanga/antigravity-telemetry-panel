@@ -1,0 +1,4 @@
+{
+  "name": "telemetry-panel",
+  "description": "实时展示反重力会话的轮次步数、延迟、Token 速率、本次/会话缓存命中率、上下文占用量与人民币费用估算。"
+}

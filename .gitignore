@@ -1,0 +1,9 @@
+ui/node_modules/
+ui/package-lock.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.state_*.json
+settings.json
+online_prices.json

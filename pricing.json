@@ -1,0 +1,102 @@
+{
+  "_note": "单价单位：美元 / 百万 token（USD per 1M tokens）；默认自动同步实时汇率，也可在面板内自定义覆盖。按模型名前缀最长匹配；未匹配时回落到在线公开价或 default。",
+  "usd_to_cny": 7.25,
+  "default": {
+    "input_per_m": 1.25,
+    "cache_read_per_m": 0.125,
+    "output_per_m": 10.0,
+    "context_window": 1000000
+  },
+  "models": {
+    "gemini-4-neon": {
+      "input_per_m": 1.5,
+      "cache_read_per_m": 0.075,
+      "output_per_m": 7.5,
+      "context_window": 1000000
+    },
+    "gemini-4-hydrogen": {
+      "input_per_m": 1.5,
+      "cache_read_per_m": 0.15,
+      "output_per_m": 7.5,
+      "context_window": 1000000
+    },
+    "gemini-4-carbon": {
+      "input_per_m": 2.5,
+      "cache_read_per_m": 0.25,
+      "output_per_m": 15.0,
+      "context_window": 1000000
+    },
+    "gemini-4-argon": {
+      "input_per_m": 0.3,
+      "cache_read_per_m": 0.03,
+      "output_per_m": 2.5,
+      "context_window": 1000000
+    },
+    "gemini-3-pro": {
+      "input_per_m": 2.0,
+      "cache_read_per_m": 0.2,
+      "output_per_m": 12.0,
+      "context_window": 1000000,
+      "above_200k": {
+        "threshold": 200000,
+        "input_per_m": 4.0,
+        "cache_read_per_m": 0.4,
+        "output_per_m": 18.0
+      }
+    },
+    "gemini-3-flash": {
+      "input_per_m": 0.5,
+      "cache_read_per_m": 0.05,
+      "output_per_m": 3.0,
+      "context_window": 1000000
+    },
+    "gemini-2.5-pro": {
+      "input_per_m": 1.25,
+      "cache_read_per_m": 0.125,
+      "output_per_m": 10.0,
+      "context_window": 1000000,
+      "above_200k": {
+        "threshold": 200000,
+        "input_per_m": 2.5,
+        "cache_read_per_m": 0.25,
+        "output_per_m": 15.0
+      }
+    },
+    "gemini-2.5-flash": {
+      "input_per_m": 0.3,
+      "cache_read_per_m": 0.03,
+      "output_per_m": 2.5,
+      "context_window": 1000000
+    },
+    "claude-sonnet": {
+      "input_per_m": 3.0,
+      "cache_read_per_m": 0.3,
+      "output_per_m": 15.0,
+      "context_window": 200000,
+      "above_200k": {
+        "threshold": 200000,
+        "input_per_m": 6.0,
+        "cache_read_per_m": 0.6,
+        "output_per_m": 22.5
+      }
+    },
+    "claude-opus": {
+      "input_per_m": 15.0,
+      "cache_read_per_m": 1.5,
+      "output_per_m": 75.0,
+      "context_window": 200000,
+      "above_200k": {
+        "threshold": 200000,
+        "input_per_m": 30.0,
+        "cache_read_per_m": 3.0,
+        "output_per_m": 112.5
+      }
+    },
+    "gpt-5": {
+      "input_per_m": 1.25,
+      "cache_read_per_m": 0.125,
+      "output_per_m": 10.0,
+      "context_window": 400000
+    }
+  }
+}
