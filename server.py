@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -20,7 +21,9 @@ HTML_PATH = Path(os.environ.get("TELEMETRY_PANEL_HTML") or (PLUGIN_ROOT / "panel
 PRICING_PATH = PLUGIN_ROOT / "pricing.json"
 ONLINE_PRICING_PATH = PLUGIN_ROOT / "online_prices.json"
 SETTINGS_PATH = PLUGIN_ROOT / "settings.json"
-BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+APP_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity"))
+BRAIN_DIR = APP_DATA_DIR / "brain"
+CONV_DB_PATH = APP_DATA_DIR / "conversation_summaries.db"
 
 APP_URI = "ui://telemetry/panel.html"
 MIN_REFRESH_MS = 500
@@ -56,6 +59,39 @@ def save_json_safe(path: Path, data: Any) -> None:
         pass
 
 
+DEFAULT_VISIBLE_SECTIONS = {
+    "context": True,
+    "session": True,
+    "today": True,
+    "records": True,
+}
+
+
+def get_visible_sections() -> dict[str, bool]:
+    cfg = load_json_safe(SETTINGS_PATH, {})
+    raw = cfg.get("visibleSections") if isinstance(cfg, dict) else None
+    out = dict(DEFAULT_VISIBLE_SECTIONS)
+    if isinstance(raw, dict):
+        for k in out:
+            if k in raw:
+                out[k] = bool(raw[k])
+    return out
+
+
+def set_visible_sections(sections: dict[str, Any]) -> dict[str, bool]:
+    cur = get_visible_sections()
+    if isinstance(sections, dict):
+        for k in cur:
+            if k in sections:
+                cur[k] = bool(sections[k])
+    cfg = load_json_safe(SETTINGS_PATH, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg["visibleSections"] = cur
+    save_json_safe(SETTINGS_PATH, cfg)
+    return cur
+
+
 def get_refresh_interval_ms() -> int:
     cfg = load_json_safe(SETTINGS_PATH, {})
     try:
@@ -79,9 +115,11 @@ def parse_iso_ts(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        if value.endswith("Z"):
-            value = value[:-1] + "+00:00"
-        return dt.datetime.fromisoformat(value).timestamp()
+        s = value.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+        return dt.datetime.fromisoformat(s).timestamp()
     except Exception:
         return None
 
@@ -529,17 +567,24 @@ def collect_today_totals(
                 continue
 
             conv_had_today = False
+            last_known_model = "unknown"
             for item in read_transcript(tx):
-                if item.get("type") != "PLANNER_RESPONSE":
+                t = item.get("type")
+                if t == "PLANNER_RESPONSE":
+                    if item.get("model"):
+                        last_known_model = str(item.get("model"))
+                elif t != "CHECKPOINT":
                     continue
                 ts = parse_iso_ts(item.get("created_at"))
                 if ts is None or ts < day_start:
                     continue
-                conv_had_today = True
                 p_in = int(item.get("input_tokens") or 0)
                 p_cache = int(item.get("cache_read_tokens") or 0)
                 p_out = int(item.get("output_tokens") or 0)
-                p_model = str(item.get("model") or "unknown")
+                if p_in == 0 and p_cache == 0 and p_out == 0:
+                    continue
+                conv_had_today = True
+                p_model = str(item.get("model") or last_known_model or "unknown")
                 p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
                 step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
                 today_cost_usd += step_usd
@@ -557,7 +602,7 @@ def collect_today_totals(
     return result
 
 
-def list_recent_conversations(limit: int = 15) -> list[tuple[str, Path, float]]:
+def list_recent_conversations(limit: int | None = None) -> list[tuple[str, Path, float]]:
     if not BRAIN_DIR.is_dir():
         return []
     found: list[tuple[str, Path, float]] = []
@@ -575,7 +620,36 @@ def list_recent_conversations(limit: int = 15) -> list[tuple[str, Path, float]]:
     except Exception:
         return []
     found.sort(key=lambda x: x[2], reverse=True)
-    return found[:limit]
+    return found[:limit] if limit is not None else found
+
+
+def read_conv_db_map() -> dict[str, dict[str, Any]]:
+    if not CONV_DB_PATH.is_file():
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{CONV_DB_PATH}?mode=ro", uri=True, timeout=0.5)
+        cur = conn.cursor()
+        for cid, title, status, not_idle, last_user_time, last_user_idx in cur.execute(
+            "SELECT conversation_id, title, status, not_fully_idle, last_user_input_time, last_user_input_step_index FROM conversation_summaries"
+        ):
+            result[str(cid)] = {
+                "title": str(title or "").strip(),
+                "status": str(status or ""),
+                "not_fully_idle": bool(not_idle),
+                "last_user_input_time": str(last_user_time or ""),
+                "last_user_input_step_index": int(last_user_idx) if last_user_idx is not None else -1,
+            }
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return result
 
 
 def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
@@ -583,7 +657,15 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     online_cfg = load_online_pricing()
     maybe_trigger_background_sync(online_cfg)
     usd_to_cny, rate_source = resolve_usd_to_cny(pricing_cfg, online_cfg)
-    recent = list_recent_conversations(15)
+    recent = list_recent_conversations()
+    db_map = read_conv_db_map()
+    recent.sort(
+        key=lambda x: (
+            1 if (db_map.get(x[0]) or {}).get("status") == "CASCADE_RUN_STATUS_RUNNING" else 0,
+            x[2],
+        ),
+        reverse=True,
+    )
 
     conv_list: list[dict[str, Any]] = []
     target_id = (conversation_id or "").strip()
@@ -594,22 +676,23 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
             target_id = cid
         if cid == target_id:
             target_path = tx_path
-        # Quick title scan from first 3 lines
-        title = cid[:8]
-        try:
-            with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
-                head = []
-                for _ in range(5):
-                    ln = fp.readline()
-                    if not ln:
-                        break
-                    try:
-                        head.append(json.loads(ln))
-                    except Exception:
-                        pass
-                title = extract_title(head, cid)
-        except Exception:
-            pass
+        db_title = (db_map.get(cid) or {}).get("title") or ""
+        title = db_title or cid[:8]
+        if not db_title:
+            try:
+                with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
+                    head = []
+                    for _ in range(5):
+                        ln = fp.readline()
+                        if not ln:
+                            break
+                        try:
+                            head.append(json.loads(ln))
+                        except Exception:
+                            pass
+                    title = extract_title(head, cid)
+            except Exception:
+                pass
         conv_list.append({
             "id": cid,
             "title": title,
@@ -635,6 +718,7 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
             "empty": True,
             "conversations": conv_list,
             "refreshIntervalMs": get_refresh_interval_ms(),
+            "visibleSections": get_visible_sections(),
             "onlinePricingMeta": online_meta,
             **today_totals,
             "updatedAt": int(time.time() * 1000),
@@ -645,6 +729,7 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     state = load_json_safe(state_path, {})
 
     planner_steps: list[tuple[int, dict[str, Any]]] = []
+    usage_steps: list[tuple[int, dict[str, Any]]] = []
     user_turn_indices: list[int] = []
     for idx, item in enumerate(entries):
         t = item.get("type")
@@ -652,6 +737,14 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
             user_turn_indices.append(idx)
         elif t == "PLANNER_RESPONSE":
             planner_steps.append((idx, item))
+            usage_steps.append((idx, item))
+        elif t == "CHECKPOINT" and (
+            int(item.get("input_tokens") or 0)
+            + int(item.get("cache_read_tokens") or 0)
+            + int(item.get("output_tokens") or 0)
+            > 0
+        ):
+            usage_steps.append((idx, item))
 
     last_turn_entry_idx = user_turn_indices[-1] if user_turn_indices else -1
 
@@ -664,12 +757,16 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     total_cost_usd = 0.0
     turn_cost_usd = 0.0
     recent_steps: list[dict[str, Any]] = []
+    model_stats: dict[str, dict[str, Any]] = {}
+    last_known_model = "unknown"
 
-    for step_seq, (idx, p) in enumerate(planner_steps, start=1):
+    for step_seq, (idx, p) in enumerate(usage_steps, start=1):
         p_in = int(p.get("input_tokens") or 0)
         p_cache = int(p.get("cache_read_tokens") or 0)
         p_out = int(p.get("output_tokens") or 0)
-        p_model = str(p.get("model") or "unknown")
+        if p.get("model"):
+            last_known_model = str(p.get("model"))
+        p_model = str(p.get("model") or last_known_model or "unknown")
         p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
         c_usd, used_tier = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
 
@@ -684,9 +781,21 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
             turn_out += p_out
             turn_cost_usd += c_usd
 
+        ms = model_stats.setdefault(
+            p_model,
+            {"model": p_model, "steps": 0, "inTok": 0, "cacheTok": 0, "outTok": 0, "costUsd": 0.0},
+        )
+        ms["steps"] += 1
+        ms["inTok"] += p_in
+        ms["cacheTok"] += p_cache
+        ms["outTok"] += p_out
+        ms["costUsd"] += c_usd
+
         p_prompt = p_in + p_cache
+        step_kind = "checkpoint" if p.get("type") == "CHECKPOINT" else "planner"
         recent_steps.append({
             "seq": step_seq,
+            "kind": step_kind,
             "model": p_model,
             "inTok": p_in,
             "cacheTok": p_cache,
@@ -699,8 +808,25 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
             "createdAt": p.get("created_at") or "",
         })
 
+    model_breakdown: list[dict[str, Any]] = []
+    for ms in sorted(model_stats.values(), key=lambda x: (-x["costUsd"], -x["steps"])):
+        m_prompt = ms["inTok"] + ms["cacheTok"]
+        m_total = m_prompt + ms["outTok"]
+        m_share = (ms["costUsd"] / total_cost_usd * 100.0) if total_cost_usd > 0 else 0.0
+        model_breakdown.append({
+            "model": ms["model"],
+            "steps": ms["steps"],
+            "inTok": ms["inTok"],
+            "cacheTok": ms["cacheTok"],
+            "outTok": ms["outTok"],
+            "totalTok": m_total,
+            "cachePct": round((ms["cacheTok"] / m_prompt * 100.0), 1) if m_prompt > 0 else 0.0,
+            "costCny": round(ms["costUsd"] * usd_to_cny, 4),
+            "costSharePct": round(m_share, 1),
+        })
+
     turns = max(len(user_turn_indices), 1) if entries else 0
-    steps = len(planner_steps)
+    steps = len(usage_steps)
     total_tok = total_in + total_cache + total_out
     turn_tok = turn_in + turn_cache + turn_out
 
@@ -712,13 +838,14 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     latest_model = "unknown"
     ctx_used_tok = 0
     latest_prompt_tok = 0
-    ctx_window = 1_000_000
+    ctx_window = int(resolve_model_pricing("", pricing_cfg, online_cfg).get("context_window") or 1_000_000)
     active_pricing = resolve_model_pricing("", pricing_cfg, online_cfg)
     if planner_steps:
         last_p = planner_steps[-1][1]
         latest_model = str(last_p.get("model") or "unknown")
         active_pricing = resolve_model_pricing(latest_model, pricing_cfg, online_cfg)
-        ctx_window = int(active_pricing.get("context_window") or 1_000_000)
+        live_ctx_win = last_p.get("context_window") or last_p.get("max_context_tokens")
+        ctx_window = int(live_ctx_win or active_pricing.get("context_window") or 1_000_000)
         latest_prompt_tok = int(last_p.get("input_tokens") or 0) + int(last_p.get("cache_read_tokens") or 0)
         ctx_used_tok = latest_prompt_tok + int(last_p.get("output_tokens") or 0)
 
@@ -730,56 +857,133 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     eff_out = float(tier_cfg["output_per_m"]) if tier_active and isinstance(tier_cfg, dict) else active_pricing["output_per_m"]
     ctx_pct = min(ctx_used_tok / ctx_window * 100.0, 100.0) if ctx_window > 0 else 0.0
 
-    # Determine whether the latest turn is still in progress or already finished.
-    # A turn is finished once the latest PLANNER_RESPONSE after the last USER_INPUT
-    # has no pending tool_calls and status == DONE.
-    turn_finished = False
+    # Latency & token speed from hook state + live DB timestamp (anchored to latest USER_EXPLICIT step)
+    db_meta = db_map.get(target_id) or {}
+    last_user_step_idx = (
+        entries[last_turn_entry_idx].get("step_index") if last_turn_entry_idx >= 0 else None
+    )
+    u_ts = parse_iso_ts(entries[last_turn_entry_idx].get("created_at")) if last_turn_entry_idx >= 0 else None
+    db_user_ts = parse_iso_ts(db_meta.get("last_user_input_time"))
+    db_user_idx = db_meta.get("last_user_input_step_index")
+    if (
+        db_user_ts
+        and last_user_step_idx is not None
+        and db_user_idx == last_user_step_idx
+    ):
+        u_ts = db_user_ts
+    state_matches_turn = (
+        last_user_step_idx is not None and state.get("last_user_step_idx") == last_user_step_idx
+    )
+
+    turn_start_ts = float(state.get("turn_start_ts") or 0.0) if state_matches_turn else 0.0
+    if u_ts and (turn_start_ts <= 0 or abs(turn_start_ts - u_ts) > 2.0):
+        # Prefer the authoritative USER_INPUT timestamp when hook state was missing or shifted
+        turn_start_ts = u_ts
+    turn_end_ts = float(state.get("turn_end_ts") or 0.0) if state_matches_turn else 0.0
+    turn_model_s = float(state.get("turn_model_s") or 0.0) if state_matches_turn else 0.0
+    last_hook_ts = float(state.get("last_hook_ts") or 0.0) if state_matches_turn else 0.0
+    now = time.time()
+    hook_in_flight = bool(
+        state_matches_turn
+        and state.get("in_flight")
+        and last_hook_ts > 0
+        and (now - last_hook_ts) < 600
+    )
+
+    try:
+        file_age_s = now - target_path.stat().st_mtime
+    except Exception:
+        file_age_s = 9999.0
+
+    # Unified turn-completion state machine covering:
+    # 1) Normal PLANNER_RESPONSE completion (no tool_calls & DONE)
+    # 2) Built-in system commands without PLANNER_RESPONSE (e.g. /compact -> CHECKPOINT DONE)
+    # 3) User cancellation (CANCELED on last turn step or last planner step)
+    # 4) Terminal errors (ERROR_MESSAGE or ERROR/INVALID without active retry)
+    # 5) Local/no-op commands or stalled turns (strict idle grace instead of ticking for 5 min)
+    turn_entries = entries[last_turn_entry_idx + 1:] if last_turn_entry_idx >= 0 else entries
+    last_turn_step = turn_entries[-1] if turn_entries else None
     last_planner_idx = planner_steps[-1][0] if planner_steps else -1
     last_planner_item = planner_steps[-1][1] if planner_steps else None
-    if last_planner_item is not None and last_planner_idx > last_turn_entry_idx:
-        if not last_planner_item.get("tool_calls") and last_planner_item.get("status") == "DONE":
-            turn_finished = True
+    last_planner_in_turn = (
+        last_planner_item if (last_planner_item is not None and last_planner_idx > last_turn_entry_idx) else None
+    )
 
-    # Latency & token speed from hook state (with transcript fallback)
-    turn_start_ts = float(state.get("turn_start_ts") or 0.0)
-    turn_end_ts = float(state.get("turn_end_ts") or 0.0)
-    turn_model_s = float(state.get("turn_model_s") or 0.0)
+    db_status = str(db_meta.get("status") or "")
+    has_live_run_status = db_status in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_IDLE")
 
-    now = time.time()
+    turn_finished = False
+    if has_live_run_status:
+        turn_finished = db_status == "CASCADE_RUN_STATUS_IDLE"
+    else:
+        wakeup_pending = (
+            last_turn_step is not None
+            and last_turn_step.get("type") == "SYSTEM_MESSAGE"
+            and file_age_s < 30
+        )
+        if not hook_in_flight and not wakeup_pending:
+            if last_planner_in_turn is not None:
+                lp_status = str(last_planner_in_turn.get("status") or "")
+                if not last_planner_in_turn.get("tool_calls") and lp_status == "DONE":
+                    turn_finished = True
+                elif lp_status == "CANCELED":
+                    turn_finished = True
+
+            if not turn_finished and last_turn_step is not None:
+                lt_type = str(last_turn_step.get("type") or "")
+                lt_status = str(last_turn_step.get("status") or "")
+                if lt_type == "CHECKPOINT" and lt_status == "DONE":
+                    turn_finished = True
+                elif lt_status == "CANCELED":
+                    turn_finished = True
+                elif (lt_type == "ERROR_MESSAGE" or lt_status in ("ERROR", "INVALID")) and file_age_s >= 10:
+                    turn_finished = True
+
     is_running = False
     turn_latency_s = 0.0
 
     if turn_finished:
         # Never use time.time() once the turn is finished so latency freezes cleanly.
+        end_step = last_turn_step or last_planner_in_turn
+        step_end_ts = parse_iso_ts(end_step.get("created_at")) if end_step is not None else None
         if turn_start_ts > 0 and turn_end_ts >= turn_start_ts:
             turn_latency_s = turn_end_ts - turn_start_ts
-        elif last_turn_entry_idx >= 0 and last_planner_item is not None:
-            u_ts = parse_iso_ts(entries[last_turn_entry_idx].get("created_at"))
-            p_ts = parse_iso_ts(last_planner_item.get("created_at"))
-            if u_ts and p_ts and p_ts >= u_ts:
-                turn_latency_s = max(p_ts - u_ts, turn_model_s)
-            else:
-                turn_latency_s = turn_model_s
+        elif turn_start_ts > 0 and step_end_ts and step_end_ts >= turn_start_ts:
+            turn_latency_s = max(step_end_ts - turn_start_ts, turn_model_s)
         else:
             turn_latency_s = turn_model_s
     else:
-        # Turn appears active; only tick live if the transcript was touched recently (< 5 min).
-        try:
-            file_age_s = now - target_path.stat().st_mtime
-        except Exception:
-            file_age_s = 9999.0
         ref_start = turn_start_ts
-        if ref_start <= 0 and last_turn_entry_idx >= 0:
-            ref_start = parse_iso_ts(entries[last_turn_entry_idx].get("created_at")) or 0.0
-        if ref_start > 0 and file_age_s < 300:
+        active_now = False
+        if ref_start > 0:
+            if has_live_run_status:
+                active_now = db_status == "CASCADE_RUN_STATUS_RUNNING"
+            elif hook_in_flight:
+                active_now = True
+            elif not turn_entries:
+                # USER_INPUT with no subsequent step yet: short grace for local/slash commands
+                active_now = file_age_s < 15
+            else:
+                lt_type = str(last_turn_step.get("type") or "") if last_turn_step else ""
+                lt_status = str(last_turn_step.get("status") or "") if last_turn_step else ""
+                waiting_on_tool = (
+                    (lt_type == "PLANNER_RESPONSE" and bool(last_turn_step.get("tool_calls")))
+                    or (lt_type == "GENERIC" and lt_status == "RUNNING")
+                )
+                active_now = file_age_s < (300 if waiting_on_tool else 30)
+
+        if active_now:
             is_running = True
             turn_latency_s = max(now - ref_start, 0.0)
         elif ref_start > 0 and turn_end_ts >= ref_start:
             turn_latency_s = turn_end_ts - ref_start
+        elif ref_start > 0 and last_turn_step is not None:
+            step_end_ts = parse_iso_ts(last_turn_step.get("created_at"))
+            turn_latency_s = max((step_end_ts - ref_start) if (step_end_ts and step_end_ts >= ref_start) else 0.0, turn_model_s)
         else:
             turn_latency_s = turn_model_s
 
-    turn_out_timed = int(state.get("turn_output_tok") or 0)
+    turn_out_timed = int(state.get("turn_output_tok") or 0) if state_matches_turn else 0
     turn_tok_per_s = (turn_out_timed / turn_model_s) if turn_model_s > 0 else 0.0
 
     total_model_s = float(state.get("total_model_s") or 0.0)
@@ -789,7 +993,7 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     return {
         "empty": False,
         "conversationId": target_id,
-        "title": extract_title(entries, target_id),
+        "title": db_meta.get("title") or extract_title(entries, target_id),
         "model": latest_model,
         "turns": turns,
         "steps": steps,
@@ -837,7 +1041,9 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
         "onlinePricingMeta": online_meta,
         **today_totals,
         "refreshIntervalMs": get_refresh_interval_ms(),
-        "recentSteps": recent_steps[-12:][::-1],
+        "visibleSections": get_visible_sections(),
+        "recentSteps": recent_steps[::-1],
+        "modelBreakdown": model_breakdown,
         "conversations": conv_list,
         "updatedAt": int(now * 1000),
     }
@@ -891,6 +1097,21 @@ TOOLS = [
                 "refreshIntervalMs": {"type": "integer"},
             },
             "required": ["refreshIntervalMs"],
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+    {
+        "name": "set_visible_sections",
+        "title": "保存面板显示模块配置",
+        "description": "供用量监控面板持久化各模块（上下文、会话累计、今日总计、调用记录）的显示开关。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "visibleSections": {"type": "object"},
+            },
+            "required": ["visibleSections"],
         },
         "_meta": {
             "ui": {"visibility": ["app"]},
@@ -1024,6 +1245,17 @@ def handle_request(msg: dict[str, Any]) -> None:
                 "result": {
                     "content": [{"type": "text", "text": f"refreshIntervalMs={saved}"}],
                     "structuredContent": {"refreshIntervalMs": saved},
+                },
+            })
+            return
+        if name == "set_visible_sections":
+            saved = set_visible_sections(args.get("visibleSections") or {})
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(saved, ensure_ascii=True)}],
+                    "structuredContent": {"visibleSections": saved},
                 },
             })
             return

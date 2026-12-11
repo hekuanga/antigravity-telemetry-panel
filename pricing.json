@@ -9,28 +9,28 @@
   },
   "models": {
     "gemini-4-neon": {
-      "input_per_m": 1.5,
-      "cache_read_per_m": 0.075,
-      "output_per_m": 7.5,
-      "context_window": 1000000
+      "input_per_m": 3.0,
+      "cache_read_per_m": 0.15,
+      "output_per_m": 15.0,
+      "context_window": 512000
     },
     "gemini-4-hydrogen": {
       "input_per_m": 1.5,
-      "cache_read_per_m": 0.15,
+      "cache_read_per_m": 0.075,
       "output_per_m": 7.5,
-      "context_window": 1000000
+      "context_window": 512000
     },
     "gemini-4-carbon": {
       "input_per_m": 2.5,
       "cache_read_per_m": 0.25,
       "output_per_m": 15.0,
-      "context_window": 1000000
+      "context_window": 512000
     },
     "gemini-4-argon": {
       "input_per_m": 0.3,
       "cache_read_per_m": 0.03,
       "output_per_m": 2.5,
-      "context_window": 1000000
+      "context_window": 512000
     },
     "gemini-3-pro": {
       "input_per_m": 2.0,
