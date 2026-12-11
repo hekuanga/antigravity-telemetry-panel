@@ -6,6 +6,7 @@ import {
 
 interface StepRow {
   seq: number;
+  kind?: 'planner' | 'checkpoint';
   model: string;
   inTok: number;
   cacheTok: number;
@@ -16,6 +17,25 @@ interface StepRow {
   hasTools: boolean;
   inCurrentTurn: boolean;
   createdAt: string;
+}
+
+interface ModelRow {
+  model: string;
+  steps: number;
+  inTok: number;
+  cacheTok: number;
+  outTok: number;
+  totalTok: number;
+  cachePct: number;
+  costCny: number;
+  costSharePct: number;
+}
+
+interface VisibleSections {
+  context: boolean;
+  session: boolean;
+  today: boolean;
+  records: boolean;
 }
 
 interface ConvOption {
@@ -87,7 +107,9 @@ interface Snapshot {
   todayTokens?: number;
   todayConversations?: number;
   refreshIntervalMs?: number;
+  visibleSections?: Partial<VisibleSections>;
   recentSteps?: StepRow[];
+  modelBreakdown?: ModelRow[];
   conversations?: ConvOption[];
   updatedAt?: number;
 }
@@ -105,6 +127,7 @@ let pollTimer: number | null = null;
 let liveTimer: number | null = null;
 let liveAnchorElapsedS = 0;
 let liveAnchorPerfMs = 0;
+let liveConvId = '';
 let inFlight = false;
 let latestSnap: Snapshot | null = null;
 
@@ -123,31 +146,55 @@ function fmtCny(v: number): string {
 
 function fmtDur(s: number): string {
   if (!s || s <= 0) return '--';
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const m = Math.floor(s / 60);
-  const r = Math.round(s % 60);
+  const totalTenths = Math.round(s * 10);
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const totalSec = Math.round(s);
+  const m = Math.floor(totalSec / 60);
+  const r = totalSec % 60;
   return `${m}m${r}s`;
 }
 
 function fmtLiveDur(s: number): string {
-  const safe = Math.max(0, s);
-  if (safe < 60) return `${safe.toFixed(1)}s`;
-  const m = Math.floor(safe / 60);
-  const r = safe % 60;
-  const secStr = r < 10 ? `0${r.toFixed(1)}` : r.toFixed(1);
+  const totalTenths = Math.round(Math.max(0, s) * 10);
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const m = Math.floor(totalTenths / 600);
+  const remTenths = totalTenths % 600;
+  const sec = remTenths / 10;
+  const secStr = sec < 10 ? `0${sec.toFixed(1)}` : sec.toFixed(1);
   return `${m}m${secStr}s`;
 }
 
-function syncLiveTimer(isRunning: boolean, baseElapsedS: number): void {
-  if (!isRunning) {
+function getDisplayLiveS(baseElapsedS: number, convId: string): number {
+  const safeBase = Math.max(0, baseElapsedS);
+  if (liveTimer !== null && liveConvId === convId) {
+    const current = liveAnchorElapsedS + (performance.now() - liveAnchorPerfMs) / 1000;
+    if (current > safeBase && current - safeBase < 2.0) {
+      return current;
+    }
+  }
+  return safeBase;
+}
+
+function syncLiveTimer(isRunning: boolean, baseElapsedS: number, convId: string): void {
+  if (!isRunning || !autoRefresh) {
     if (liveTimer !== null) {
       window.clearInterval(liveTimer);
       liveTimer = null;
     }
+    if (!isRunning) {
+      liveConvId = '';
+    }
     return;
   }
-  liveAnchorElapsedS = Math.max(0, baseElapsedS);
-  liveAnchorPerfMs = performance.now();
+  const safeBase = Math.max(0, baseElapsedS);
+  const current = liveAnchorElapsedS + (performance.now() - liveAnchorPerfMs) / 1000;
+  const keepMonotonic =
+    liveTimer !== null && liveConvId === convId && current > safeBase && current - safeBase < 2.0;
+  if (!keepMonotonic) {
+    liveAnchorElapsedS = safeBase;
+    liveAnchorPerfMs = performance.now();
+    liveConvId = convId;
+  }
   if (liveTimer === null) {
     liveTimer = window.setInterval(() => {
       const el = document.getElementById('liveTimer');
@@ -174,12 +221,25 @@ function fmtIntervalSec(ms: number): string {
 let shellMounted = false;
 let lastConvSig = '';
 let pricingOpen = false;
+let displayOpen = false;
 let pricingStatusMsg = '';
 let pricingDirty = false;
 let syncedDraftRate: number | null = null;
 let syncingOnline = false;
 let tipMap: Record<string, string> = {};
 let activeTipKey = '';
+let sectionsSynced = false;
+let visibleSections: VisibleSections = {
+  context: true,
+  session: true,
+  today: true,
+  records: true,
+};
+let recordsTab: 'steps' | 'models' = 'steps';
+let onlyCurrentTurn = false;
+let recordsPage = 1;
+let lastRenderedConvId = '';
+const PAGE_SIZE = 10;
 
 function rateSourceLabel(src?: string): string {
   if (src === 'custom') return '自定义';
@@ -306,7 +366,7 @@ function buildTips(snap: Snapshot): Record<string, string> {
   `;
 
   const ctxUsed = snap.ctxUsedTokens ?? 0;
-  const ctxWin = snap.ctxWindow ?? 1000000;
+  const ctxWin = snap.ctxWindow ?? 0;
   const ctxRemain = Math.max(0, ctxWin - ctxUsed);
   let tierCtxRow = '';
   if (ap && ap.hasTier) {
@@ -318,8 +378,8 @@ function buildTips(snap: Snapshot): Record<string, string> {
   tips.ctx = `
     <div class="tip-title">上下文窗口明细</div>
     <div class="tip-row"><span>当前占用</span><span class="mono">${fmtNum(ctxUsed)} tok (${(snap.ctxPct ?? 0).toFixed(1)}%)</span></div>
-    <div class="tip-row"><span>剩余可用</span><span class="mono">${fmtNum(ctxRemain)} tok</span></div>
-    <div class="tip-row"><span>窗口上限</span><span class="mono">${fmtNum(ctxWin)} tok</span></div>
+    <div class="tip-row"><span>剩余可用</span><span class="mono">${ctxWin > 0 ? `${fmtNum(ctxRemain)} tok` : '--'}</span></div>
+    <div class="tip-row"><span>窗口上限</span><span class="mono">${ctxWin > 0 ? `${fmtNum(ctxWin)} tok` : '--'}</span></div>
     ${tierCtxRow}
   `;
 
@@ -339,9 +399,9 @@ function buildTips(snap: Snapshot): Record<string, string> {
   const todayConvs = Math.max(snap.todayConversations ?? 1, 1);
   const todayCost = snap.todayCostCny ?? 0;
   tips.today = `
-    <div class="tip-title">今日跨会话统计（本地时间 00:00 起）</div>
+    <div class="tip-title">今日全部会话（今日 00:00 起，含当前）</div>
     <div class="tip-row"><span>今日活跃会话</span><span class="mono">${snap.todayConversations ?? 0} 个</span></div>
-    <div class="tip-row"><span>今日总估算费用</span><span class="mono">${fmtCny(todayCost)}</span></div>
+    <div class="tip-row"><span>今日总费用</span><span class="mono">${fmtCny(todayCost)}</span></div>
     <div class="tip-row"><span>今日总 Token</span><span class="mono">${fmtNum(snap.todayTokens ?? 0)}</span></div>
     <div class="tip-row"><span>单会话均摊</span><span class="mono">${fmtCny(todayCost / todayConvs)}</span></div>
   `;
@@ -379,16 +439,21 @@ function buildTips(snap: Snapshot): Record<string, string> {
     <div class="tip-row"><span>会话标题</span><span>${esc(snap.title || '未知')}</span></div>
     <div class="tip-row"><span>会话 ID</span><span class="mono">${esc((snap.conversationId || '').slice(0, 12) || '--')}</span></div>
   `;
+  tips.btnDisplay = `<div class="tip-mini">自定义需要显示的统计模块（偏好自动保存）</div>`;
   tips.btnPricing = `<div class="tip-mini">展开或收起模型单价与实时汇率配置</div>`;
   tips.btnAuto = `<div class="tip-mini">${autoRefresh ? '点击暂停自动轮询刷新' : '点击恢复自动轮询刷新'}</div>`;
   tips.btnRefresh = `<div class="tip-mini">立即重新读取当前会话日志</div>`;
   tips.btnClosePricing = `<div class="tip-mini">放弃未保存草稿并收起面板</div>`;
   tips.btnRevert = `<div class="tip-mini">放弃当前草稿，还原为已保存配置</div>`;
   tips.btnSync = `<div class="tip-mini">拉取最新公开模型价与实时汇率并预填到输入框（保存才覆盖）</div>`;
+  tips.btnOnlyTurn = `<div class="tip-mini">${onlyCurrentTurn ? '当前仅看本次任务，点击查看本会话全部调用' : '点击只筛选本次任务的调用（左侧蓝条标识）'}</div>`;
+  tips.pageJump = `<div class="tip-mini">输入页码后按回车或失焦快速跳转</div>`;
 
   for (const st of snap.recentSteps || []) {
+    const kindText = st.kind === 'checkpoint' ? '上下文压缩 (CHECKPOINT)' : '模型调用';
     tips[`step-${st.seq}`] = `
       <div class="tip-title">第 #${st.seq} 步调用明细${st.inCurrentTurn ? '（本次任务）' : ''}</div>
+      <div class="tip-row"><span>类型</span><span>${kindText}</span></div>
       <div class="tip-row"><span>调用时间</span><span class="mono">${esc(fmtStepFullTime(st.createdAt))}</span></div>
       <div class="tip-row"><span>使用模型</span><span class="mono">${esc(st.model)}</span></div>
       <div class="tip-sep"></div>
@@ -398,6 +463,20 @@ function buildTips(snap: Snapshot): Record<string, string> {
       <div class="tip-sep"></div>
       <div class="tip-row"><span>缓存命中率</span><span class="mono">${st.cachePct.toFixed(1)}%</span></div>
       <div class="tip-row"><span>单步估算${st.tierActive ? ' (>200k)' : ''}</span><span class="mono">${fmtCny(st.costCny)}</span></div>
+    `;
+  }
+
+  for (const [mi, mr] of (snap.modelBreakdown || []).entries()) {
+    tips[`model-${mi}`] = `
+      <div class="tip-title">${esc(mr.model)}</div>
+      <div class="tip-row"><span>调用步数</span><span class="mono">${mr.steps} 步</span></div>
+      <div class="tip-row"><span>估算费用</span><span class="mono">${fmtCny(mr.costCny)}（占比 ${mr.costSharePct.toFixed(1)}%）</span></div>
+      <div class="tip-sep"></div>
+      <div class="tip-row"><span>未命中输入</span><span class="mono">${fmtNum(mr.inTok)} tok</span></div>
+      <div class="tip-row"><span>缓存读取</span><span class="mono">${fmtNum(mr.cacheTok)} tok</span></div>
+      <div class="tip-row"><span>模型输出</span><span class="mono">${fmtNum(mr.outTok)} tok</span></div>
+      <div class="tip-sep"></div>
+      <div class="tip-row"><span>缓存命中率</span><span class="mono">${mr.cachePct.toFixed(1)}%</span></div>
     `;
   }
 
@@ -417,9 +496,22 @@ function ensureShell(): void {
         <input id="intervalInput" type="number" min="${MIN_INTERVAL_S}" max="${MAX_INTERVAL_S}" step="0.5" value="${fmtIntervalSec(refreshIntervalMs)}" />
         <span>s</span>
       </div>
+      <button id="displayBtn" data-tip="btnDisplay">显示</button>
       <button id="pricingBtn" data-tip="btnPricing">单价</button>
       <button id="autoBtn" class="${autoRefresh ? 'active' : ''}" data-tip="btnAuto">${autoRefresh ? '自动' : '暂停'}</button>
       <button id="refreshBtn" data-tip="btnRefresh">刷新</button>
+    </div>
+    <div id="displayDrawer" class="pricing-drawer hidden">
+      <div class="drawer-head">
+        <span>显示模块（本次任务常驻）</span>
+        <button id="closeDisplayBtn" class="ghost-btn">收起</button>
+      </div>
+      <div class="display-grid">
+        <label class="check-chip"><input type="checkbox" data-sec="context" checked /><span>上下文占用</span></label>
+        <label class="check-chip"><input type="checkbox" data-sec="session" checked /><span>当前会话累计</span></label>
+        <label class="check-chip"><input type="checkbox" data-sec="today" checked /><span>今日全部会话</span></label>
+        <label class="check-chip"><input type="checkbox" data-sec="records" checked /><span>调用记录与模型</span></label>
+      </div>
     </div>
     <div id="pricingDrawer" class="pricing-drawer hidden">
       <div class="drawer-head">
@@ -437,7 +529,7 @@ function ensureShell(): void {
           <input id="pRate" type="number" step="0.0001" min="0.1" />
         </label>
       </div>
-      <div class="drawer-row three">
+      <div class="drawer-row four">
         <label>
           <span>输入 $/1M</span>
           <input id="pIn" type="number" step="0.01" min="0" />
@@ -449,6 +541,10 @@ function ensureShell(): void {
         <label>
           <span>输出 $/1M</span>
           <input id="pOut" type="number" step="0.05" min="0" />
+        </label>
+        <label>
+          <span>窗口 (k)</span>
+          <input id="pCtxK" type="number" step="1" min="1" />
         </label>
       </div>
       <div class="drawer-actions">
@@ -479,6 +575,52 @@ function ensureShell(): void {
     }
   });
   root.addEventListener('pointerdown', hideTip);
+  root.addEventListener('click', (e) => {
+    const el = (e.target as HTMLElement | null)?.closest('[data-action]') as HTMLElement | null;
+    if (!el) return;
+    const action = el.getAttribute('data-action');
+    if (action === 'tab-steps') {
+      recordsTab = 'steps';
+      render(latestSnap);
+    } else if (action === 'tab-models') {
+      recordsTab = 'models';
+      render(latestSnap);
+    } else if (action === 'toggle-only-turn') {
+      onlyCurrentTurn = !onlyCurrentTurn;
+      recordsPage = 1;
+      render(latestSnap);
+    } else if (action === 'page-prev') {
+      if (recordsPage > 1) {
+        recordsPage -= 1;
+        render(latestSnap);
+      }
+    } else if (action === 'page-next') {
+      recordsPage += 1;
+      render(latestSnap);
+    }
+  });
+  const applyPageJump = (input: HTMLInputElement): void => {
+    const raw = parseInt(input.value, 10);
+    if (Number.isFinite(raw)) {
+      const maxP = Math.max(1, parseInt(input.max || '1', 10) || 1);
+      recordsPage = Math.max(1, Math.min(maxP, raw));
+    }
+    input.blur();
+    render(latestSnap);
+  };
+  root.addEventListener('change', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target && target.id === 'pageJumpInput') {
+      applyPageJump(target as HTMLInputElement);
+    }
+  });
+  root.addEventListener('keydown', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target && target.id === 'pageJumpInput' && (e as KeyboardEvent).key === 'Enter') {
+      e.preventDefault();
+      applyPageJump(target as HTMLInputElement);
+    }
+  });
   window.addEventListener('scroll', hideTip, true);
 }
 
@@ -498,6 +640,7 @@ function populatePricingDrawer(snap: Snapshot | null): void {
   const inEl = document.getElementById('pIn') as HTMLInputElement | null;
   const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
   const outEl = document.getElementById('pOut') as HTMLInputElement | null;
+  const ctxKEl = document.getElementById('pCtxK') as HTMLInputElement | null;
   const rateEl = document.getElementById('pRate') as HTMLInputElement | null;
   const rateLabel = document.getElementById('pRateLabel');
   const modelInfo = document.getElementById('drawerModelInfo');
@@ -505,6 +648,10 @@ function populatePricingDrawer(snap: Snapshot | null): void {
   if (inEl && ap) inEl.value = String(ap.baseInputPerM ?? ap.inputPerM);
   if (cacheEl && ap) cacheEl.value = String(ap.baseCacheReadPerM ?? ap.cacheReadPerM);
   if (outEl && ap) outEl.value = String(ap.baseOutputPerM ?? ap.outputPerM);
+  if (ctxKEl) {
+    const winVal = ap?.contextWindow ?? snap.ctxWindow ?? 0;
+    ctxKEl.value = winVal > 0 ? String(Math.round(winVal / 1000)) : '';
+  }
   if (rateEl) rateEl.value = String(snap.usdToCny ?? 7.25);
   if (rateLabel) rateLabel.textContent = `汇率(${rateSourceLabel(snap.rateSource)})`;
   if (modelInfo) {
@@ -564,6 +711,22 @@ function syncToolbar(snap: Snapshot | null): void {
     intervalInput.value = fmtIntervalSec(refreshIntervalMs);
   }
 
+  const displayBtn = document.getElementById('displayBtn');
+  if (displayBtn) {
+    displayBtn.className = displayOpen ? 'active' : '';
+  }
+
+  const displayDrawer = document.getElementById('displayDrawer');
+  if (displayDrawer) {
+    displayDrawer.classList.toggle('hidden', !displayOpen);
+    displayDrawer.querySelectorAll<HTMLInputElement>('input[data-sec]').forEach((cb) => {
+      const key = cb.getAttribute('data-sec') as keyof VisibleSections | null;
+      if (key && key in visibleSections) {
+        cb.checked = visibleSections[key];
+      }
+    });
+  }
+
   const pricingBtn = document.getElementById('pricingBtn');
   if (pricingBtn) {
     const isDefault = snap?.activePricing?.source === 'default';
@@ -601,8 +764,26 @@ function render(snap: Snapshot | null): void {
     }
   }
 
+  if (snap && snap.visibleSections && !sectionsSynced) {
+    sectionsSynced = true;
+    visibleSections = {
+      context: snap.visibleSections.context ?? true,
+      session: snap.visibleSections.session ?? true,
+      today: snap.visibleSections.today ?? true,
+      records: snap.visibleSections.records ?? true,
+    };
+  }
+  if (snap && snap.conversationId && snap.conversationId !== lastRenderedConvId) {
+    lastRenderedConvId = snap.conversationId;
+    recordsPage = 1;
+  }
+
   ensureShell();
   syncToolbar(snap);
+
+  if (document.activeElement && document.activeElement.id === 'pageJumpInput') {
+    return;
+  }
 
   const content = document.getElementById('content');
   if (!content) return;
@@ -624,19 +805,50 @@ function render(snap: Snapshot | null): void {
   const timeStr = snap.updatedAt
     ? new Date(snap.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : '';
+  const displayLiveS = getDisplayLiveS(snap.turnLatencyS ?? 0, snap.conversationId || '');
   const latencyBadge = snap.isRunning
-    ? `<span class="sec-badge running tip-target" data-tip="speed"><i class="pulse"></i>进行中 <span id="liveTimer">${fmtLiveDur(snap.turnLatencyS ?? 0)}</span></span>`
+    ? autoRefresh
+      ? `<span class="sec-badge running tip-target" data-tip="speed"><i class="pulse"></i>进行中 <span id="liveTimer">${fmtLiveDur(displayLiveS)}</span></span>`
+      : `<span class="sec-badge tip-target" data-tip="speed">已暂停 ${fmtDur(snap.turnLatencyS ?? 0)}</span>`
     : `<span class="sec-badge tip-target" data-tip="speed">耗时 ${fmtDur(snap.turnLatencyS ?? 0)}</span>`;
 
-  const stepsHtml = (snap.recentSteps || [])
-    .map(
-      (st) => `
+  const allSteps = snap.recentSteps || [];
+  const filteredSteps = onlyCurrentTurn ? allSteps.filter((st) => st.inCurrentTurn) : allSteps;
+  const totalPages = Math.max(1, Math.ceil(filteredSteps.length / PAGE_SIZE));
+  if (recordsPage > totalPages) recordsPage = totalPages;
+  if (recordsPage < 1) recordsPage = 1;
+  const pageStart = (recordsPage - 1) * PAGE_SIZE;
+  const pageSteps = filteredSteps.slice(pageStart, pageStart + PAGE_SIZE);
+
+  const stepsHtml = pageSteps
+    .map((st) => {
+      const isLowHit = st.cachePct < 20 && st.inTok + st.cacheTok > 5000;
+      const miniTag =
+        st.kind === 'checkpoint'
+          ? '<span class="cp-mini">压缩</span>'
+          : st.tierActive
+            ? '<span class="tier-mini">200k+</span>'
+            : '';
+      return `
       <tr class="${st.inCurrentTurn ? 'cur-turn' : ''}" data-tip="step-${st.seq}">
-        <td class="mono nowrap col-seq">#${st.seq}${st.tierActive ? '<span class="tier-mini">200k+</span>' : ''}</td>
+        <td class="mono nowrap col-seq">#${st.seq}${miniTag}</td>
         <td class="mono nowrap col-time">${esc(fmtStepTime(st.createdAt))}</td>
         <td class="mono nowrap col-tok">${fmtTok(st.inTok)}/${fmtTok(st.cacheTok)}/${fmtTok(st.outTok)}</td>
-        <td class="mono nowrap right col-hit">${st.cachePct.toFixed(0)}%</td>
+        <td class="mono nowrap right col-hit${isLowHit ? ' hit-low' : ''}">${st.cachePct.toFixed(0)}%</td>
         <td class="mono nowrap right col-cost">${fmtCny(st.costCny)}</td>
+      </tr>
+    `;
+    })
+    .join('');
+
+  const modelsHtml = (snap.modelBreakdown || [])
+    .map(
+      (mr, mi) => `
+      <tr data-tip="model-${mi}">
+        <td class="mono col-model">${esc(mr.model)}</td>
+        <td class="mono nowrap right">${mr.steps}</td>
+        <td class="mono nowrap right">${fmtTok(mr.totalTok)}</td>
+        <td class="mono nowrap right">${fmtCny(mr.costCny)}</td>
       </tr>
     `,
     )
@@ -685,18 +897,26 @@ function render(snap: Snapshot | null): void {
       </div>
     </section>
 
-    <section class="ctx-box tip-target" data-tip="ctx">
+    ${
+      visibleSections.context
+        ? `<section class="ctx-box tip-target" data-tip="ctx">
       <div class="ctx-head">
         <span class="sec-title">上下文占用</span>
-        <span class="ctx-num mono"><b>${fmtTok(snap.ctxUsedTokens ?? 0)}</b> / ${fmtTok(snap.ctxWindow ?? 1000000)} · <span class="ctx-pct-${ctxLevel}">${ctxPct.toFixed(1)}%</span></span>
+        <span class="ctx-num mono"><b>${fmtTok(snap.ctxUsedTokens ?? 0)}</b> / ${snap.ctxWindow ? fmtTok(snap.ctxWindow) : '--'} · <span class="ctx-pct-${ctxLevel}">${ctxPct.toFixed(1)}%</span></span>
       </div>
       <div class="progress">
         <div class="progress-bar bar-${ctxLevel}" style="width: ${Math.min(ctxPct, 100)}%"></div>
       </div>
-    </section>
+    </section>`
+        : ''
+    }
 
-    <section class="session-box">
-      <div class="tip-target" data-tip="session">
+    ${
+      visibleSections.session || visibleSections.today
+        ? `<section class="session-box">
+      ${
+        visibleSections.session
+          ? `<div class="tip-target" data-tip="session">
         <div class="sec-head">
           <span class="sec-title">当前会话累计</span>
           <span class="sec-note">${snap.turns ?? 0} 轮 · ${snap.steps ?? 0} 步</span>
@@ -720,36 +940,83 @@ function render(snap: Snapshot | null): void {
           </div>
         </div>
         <div class="token-split mono">输入 ${fmtTok(snap.totalIn ?? 0)} · 缓存 ${fmtTok(snap.totalCache ?? 0)} · 输出 ${fmtTok(snap.totalOut ?? 0)}</div>
-      </div>
-      <div class="today-bar tip-target" data-tip="today">
-        <span class="today-label">今日跨会话总计（${snap.todayConversations ?? 0} 个会话）</span>
+      </div>`
+          : ''
+      }
+      ${
+        visibleSections.today
+          ? `<div class="today-bar${visibleSections.session ? '' : ' solo'} tip-target" data-tip="today">
+        <span class="today-label">今日全部会话（${snap.todayConversations ?? 0} 个）</span>
         <span class="today-val mono"><b>${fmtCny(snap.todayCostCny ?? 0)}</b> · ${fmtTok(snap.todayTokens ?? 0)} tok</span>
-      </div>
-    </section>
+      </div>`
+          : ''
+      }
+    </section>`
+        : ''
+    }
 
-    <div class="steps-wrap">
+    ${
+      visibleSections.records
+        ? `<div class="steps-wrap">
       <div class="steps-title">
-        <span>最近调用</span>
-        <span class="legend"><i class="dot-cur"></i>蓝条=本次任务</span>
+        <div class="steps-tabs">
+          <button type="button" class="tab-btn${recordsTab === 'steps' ? ' active' : ''}" data-action="tab-steps">调用记录 (${allSteps.length})</button>
+          <button type="button" class="tab-btn${recordsTab === 'models' ? ' active' : ''}" data-action="tab-models">按模型 (${(snap.modelBreakdown || []).length})</button>
+        </div>
+        ${
+          recordsTab === 'steps'
+            ? `<button type="button" class="filter-pill${onlyCurrentTurn ? ' active' : ''}" data-action="toggle-only-turn" data-tip="btnOnlyTurn">仅本次</button>`
+            : `<span class="legend">按费用排序</span>`
+        }
       </div>
-      <table>
+      ${
+        recordsTab === 'steps'
+          ? `<table>
         <thead>
           <tr>
-            <th class="nowrap col-seq">步</th>
+            <th class="nowrap col-seq">步数</th>
             <th class="nowrap col-time">时间</th>
-            <th class="nowrap col-tok">入/缓/出</th>
-            <th class="nowrap right col-hit">命中</th>
-            <th class="nowrap right col-cost">估算</th>
+            <th class="nowrap col-tok">输入/缓存/输出</th>
+            <th class="nowrap right col-hit">命中率</th>
+            <th class="nowrap right col-cost">费用</th>
           </tr>
         </thead>
         <tbody>
           ${stepsHtml || '<tr><td colspan="5" class="empty-cell">暂无调用记录</td></tr>'}
         </tbody>
       </table>
-    </div>
+      ${
+        filteredSteps.length > PAGE_SIZE
+          ? `<div class="pager">
+        <button type="button" data-action="page-prev" ${recordsPage <= 1 ? 'disabled' : ''}>上一页</button>
+        <span class="pager-jump mono">
+          <input id="pageJumpInput" class="page-input mono" type="number" min="1" max="${totalPages}" value="${recordsPage}" data-tip="pageJump" />
+          <span>/ ${totalPages} · 共 ${filteredSteps.length} 步</span>
+        </span>
+        <button type="button" data-action="page-next" ${recordsPage >= totalPages ? 'disabled' : ''}>下一页</button>
+      </div>`
+          : ''
+      }`
+          : `<table>
+        <thead>
+          <tr>
+            <th>模型</th>
+            <th class="nowrap right">步数</th>
+            <th class="nowrap right">Token</th>
+            <th class="nowrap right">费用</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${modelsHtml || '<tr><td colspan="4" class="empty-cell">暂无模型统计</td></tr>'}
+        </tbody>
+      </table>`
+      }
+    </div>`
+        : ''
+    }
   `;
 
-  syncLiveTimer(Boolean(snap.isRunning), snap.turnLatencyS ?? 0);
+  syncLiveTimer(Boolean(snap.isRunning), snap.turnLatencyS ?? 0, snap.conversationId || '');
 
   if (activeTipKey && tipMap[activeTipKey]) {
     const tipEl = document.getElementById('hoverTip');
@@ -796,10 +1063,44 @@ function bindControls(): void {
       }
     };
   }
+  const displayBtn = document.getElementById('displayBtn');
+  if (displayBtn) {
+    displayBtn.onclick = () => {
+      displayOpen = !displayOpen;
+      if (displayOpen) pricingOpen = false;
+      syncToolbar(latestSnap);
+    };
+  }
+  const closeDisplayBtn = document.getElementById('closeDisplayBtn');
+  if (closeDisplayBtn) {
+    closeDisplayBtn.onclick = () => {
+      displayOpen = false;
+      syncToolbar(latestSnap);
+    };
+  }
+  const displayDrawer = document.getElementById('displayDrawer');
+  if (displayDrawer) {
+    displayDrawer.querySelectorAll<HTMLInputElement>('input[data-sec]').forEach((cb) => {
+      cb.onchange = () => {
+        const key = cb.getAttribute('data-sec') as keyof VisibleSections | null;
+        if (!key || !(key in visibleSections)) return;
+        visibleSections = { ...visibleSections, [key]: cb.checked };
+        sectionsSynced = true;
+        render(latestSnap);
+        void app
+          .callServerTool({
+            name: 'set_visible_sections',
+            arguments: { visibleSections },
+          })
+          .catch(() => {});
+      };
+    });
+  }
   const pricingBtn = document.getElementById('pricingBtn');
   if (pricingBtn) {
     pricingBtn.onclick = () => {
       pricingOpen = !pricingOpen;
+      if (pricingOpen) displayOpen = false;
       pricingStatusMsg = '';
       if (pricingOpen) populatePricingDrawer(latestSnap);
       syncToolbar(latestSnap);
@@ -822,7 +1123,7 @@ function bindControls(): void {
       populatePricingDrawer(latestSnap);
     };
   }
-  for (const id of ['pModelKey', 'pIn', 'pCache', 'pOut', 'pRate']) {
+  for (const id of ['pModelKey', 'pIn', 'pCache', 'pOut', 'pCtxK', 'pRate']) {
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener('input', () => {
@@ -839,6 +1140,7 @@ function bindControls(): void {
       const inputPerM = Number((document.getElementById('pIn') as HTMLInputElement | null)?.value);
       const cacheReadPerM = Number((document.getElementById('pCache') as HTMLInputElement | null)?.value);
       const outputPerM = Number((document.getElementById('pOut') as HTMLInputElement | null)?.value);
+      const ctxK = Number((document.getElementById('pCtxK') as HTMLInputElement | null)?.value);
       const usdToCny = Number((document.getElementById('pRate') as HTMLInputElement | null)?.value);
       const isSyncedRate =
         syncedDraftRate !== null && Number.isFinite(usdToCny) && Math.abs(usdToCny - syncedDraftRate) < 0.0005;
@@ -852,6 +1154,7 @@ function bindControls(): void {
             inputPerM: Number.isFinite(inputPerM) ? inputPerM : 1.25,
             cacheReadPerM: Number.isFinite(cacheReadPerM) ? cacheReadPerM : 0.125,
             outputPerM: Number.isFinite(outputPerM) ? outputPerM : 10,
+            contextWindow: Number.isFinite(ctxK) && ctxK >= 1 ? Math.round(ctxK * 1000) : undefined,
             usdToCny: Number.isFinite(usdToCny) ? usdToCny : 7.25,
             customRate: !isSyncedRate,
           },
@@ -895,6 +1198,7 @@ function bindControls(): void {
             inputPerM: number;
             cacheReadPerM: number;
             outputPerM: number;
+            contextWindow?: number;
           } | null;
           error?: string;
         };
@@ -904,9 +1208,13 @@ function bindControls(): void {
             const inEl = document.getElementById('pIn') as HTMLInputElement | null;
             const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
             const outEl = document.getElementById('pOut') as HTMLInputElement | null;
+            const ctxKEl = document.getElementById('pCtxK') as HTMLInputElement | null;
             if (inEl) inEl.value = String(sc.matchedModel.inputPerM);
             if (cacheEl) cacheEl.value = String(sc.matchedModel.cacheReadPerM);
             if (outEl) outEl.value = String(sc.matchedModel.outputPerM);
+            if (ctxKEl && sc.matchedModel.contextWindow) {
+              ctxKEl.value = String(Math.round(sc.matchedModel.contextWindow / 1000));
+            }
             pricingDirty = true;
             parts.push(`已预填在线价（命中 ${sc.matchedModel.matchedKey}）`);
           } else {
