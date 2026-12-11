@@ -14,9 +14,28 @@ interface StepRow {
   cachePct: number;
   costCny: number;
   tierActive?: boolean;
+  tierThreshold?: number;
   hasTools: boolean;
   inCurrentTurn: boolean;
   createdAt: string;
+}
+
+interface PricingTier {
+  threshold: number;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+}
+
+interface ProviderOption {
+  id: string;
+  label: string;
+  isOfficial: boolean;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow: number;
+  tiers: PricingTier[];
 }
 
 interface ModelRow {
@@ -54,9 +73,9 @@ interface ActivePricing {
   hasTier?: boolean;
   tierActive?: boolean;
   tierThreshold?: number;
-  tierInputPerM?: number | null;
-  tierCacheReadPerM?: number | null;
-  tierOutputPerM?: number | null;
+  tiers?: PricingTier[];
+  providerName?: string;
+  providerOfficial?: boolean;
   contextWindow: number;
   source: 'local' | 'online' | 'default';
   matchedKey: string;
@@ -108,6 +127,7 @@ interface Snapshot {
   todayConversations?: number;
   refreshIntervalMs?: number;
   visibleSections?: Partial<VisibleSections>;
+  pageSize?: number;
   recentSteps?: StepRow[];
   modelBreakdown?: ModelRow[];
   conversations?: ConvOption[];
@@ -226,6 +246,12 @@ let pricingStatusMsg = '';
 let pricingDirty = false;
 let syncedDraftRate: number | null = null;
 let syncingOnline = false;
+let draftProviders: ProviderOption[] = [];
+let selectedProviderId = '';
+let draftTiers: PricingTier[] = [];
+let draftProviderName = '';
+let draftProviderOfficial = false;
+let providerMenuOpen = false;
 let tipMap: Record<string, string> = {};
 let activeTipKey = '';
 let sectionsSynced = false;
@@ -239,7 +265,86 @@ let recordsTab: 'steps' | 'models' = 'steps';
 let onlyCurrentTurn = false;
 let recordsPage = 1;
 let lastRenderedConvId = '';
-const PAGE_SIZE = 10;
+let hostMaxHeightPx: number | null = null;
+let calibratedBaseH: number | null = null;
+let lastRowH = 26;
+let dynamicPageSize = 12;
+let customPageSize = 0; // 0 = auto fit
+
+function getBaseRows(): number {
+  return customPageSize > 0 ? customPageSize : 12;
+}
+
+function getEffectivePageSize(): number {
+  return dynamicPageSize;
+}
+
+function recalcHostPageSize(): void {
+  if (recordsTab !== 'steps') return;
+  const wrap = document.getElementById('stepsWrap');
+  const appEl = document.getElementById('app');
+  if (!wrap || !appEl) return;
+
+  const hasDrawer = displayOpen || pricingOpen;
+  const allVisible = visibleSections.context && visibleSections.session && visibleSections.today;
+  const baseRows = getBaseRows();
+  const rowsInDom = wrap.querySelectorAll('tbody tr').length;
+  const rowEl = wrap.querySelector('tbody tr') as HTMLElement | null;
+  if (rowEl && rowsInDom > 0) {
+    const h = rowEl.getBoundingClientRect().height;
+    if (h >= 18 && h <= 45) lastRowH = h;
+  }
+
+  // Calibrate exact baseline height on the standard full-page view
+  if (
+    hostMaxHeightPx === null &&
+    !hasDrawer &&
+    allVisible &&
+    !onlyCurrentTurn &&
+    rowsInDom >= baseRows
+  ) {
+    calibratedBaseH = appEl.getBoundingClientRect().height;
+    if (dynamicPageSize !== baseRows) {
+      dynamicPageSize = baseRows;
+      if (latestSnap) render(latestSnap);
+    }
+    return;
+  }
+
+  // Compute target height from host container or calibrated standard view height
+  const targetH = hostMaxHeightPx !== null ? hostMaxHeightPx : calibratedBaseH;
+  if (targetH === null) {
+    const est = !hasDrawer && allVisible ? baseRows : Math.max(3, baseRows - (pricingOpen ? 7 : displayOpen ? 5 : 0));
+    if (est !== dynamicPageSize) {
+      dynamicPageSize = est;
+      if (latestSnap) render(latestSnap);
+    }
+    return;
+  }
+
+  const topY = wrap.getBoundingClientRect().top;
+  const headH = (wrap.querySelector('.steps-title') as HTMLElement | null)?.getBoundingClientRect().height || 29;
+  const theadH = (wrap.querySelector('thead') as HTMLElement | null)?.getBoundingClientRect().height || 24;
+  const pagerH = (wrap.querySelector('.pager') as HTMLElement | null)?.getBoundingClientRect().height || 31;
+  const bottomPad = hostMaxHeightPx !== null ? 10 : 8;
+  const avail = targetH - topY - headH - theadH - pagerH - bottomPad;
+  const fit = Math.max(3, Math.min(35, Math.floor(avail / lastRowH)));
+  if (fit !== dynamicPageSize) {
+    dynamicPageSize = fit;
+    if (latestSnap) render(latestSnap);
+  }
+}
+
+function applyHostDims(ctx: { containerDimensions?: { height?: number; maxHeight?: number } } | undefined): void {
+  const dims = ctx?.containerDimensions;
+  const h = dims?.maxHeight ?? dims?.height;
+  if (typeof h === 'number' && Number.isFinite(h) && h > 200) {
+    if (hostMaxHeightPx !== h) {
+      hostMaxHeightPx = h;
+      window.requestAnimationFrame(recalcHostPageSize);
+    }
+  }
+}
 
 function rateSourceLabel(src?: string): string {
   if (src === 'custom') return '自定义';
@@ -328,18 +433,25 @@ function buildTips(snap: Snapshot): Record<string, string> {
   const tips: Record<string, string> = {};
 
   if (ap) {
-    const tierNote = ap.hasTier
+    const tiers = ap.tiers || [];
+    const tierRowsHtml = tiers.length > 0
       ? `<div class="tip-sep"></div>
-         <div class="tip-row"><span>≤${fmtTok(ap.tierThreshold || 200000)} 基础档</span><span class="mono">$${fmtUsdShort(ap.baseInputPerM ?? ap.inputPerM)} / $${fmtUsdShort(ap.baseCacheReadPerM ?? ap.cacheReadPerM)} / $${fmtUsdShort(ap.baseOutputPerM ?? ap.outputPerM)}</span></div>
-         <div class="tip-row"><span>&gt;${fmtTok(ap.tierThreshold || 200000)} 阶梯档</span><span class="mono">$${fmtUsdShort(ap.tierInputPerM ?? ap.inputPerM)} / $${fmtUsdShort(ap.tierCacheReadPerM ?? ap.cacheReadPerM)} / $${fmtUsdShort(ap.tierOutputPerM ?? ap.outputPerM)}</span></div>`
+         <div class="tip-row"><span>≤${fmtTok(tiers[0].threshold)} 基础档</span><span class="mono">$${fmtUsdShort(ap.baseInputPerM ?? ap.inputPerM)} / $${fmtUsdShort(ap.baseCacheReadPerM ?? ap.cacheReadPerM)} / $${fmtUsdShort(ap.baseOutputPerM ?? ap.outputPerM)}</span></div>
+         ${tiers.map((t) => `<div class="tip-row"><span>&gt;${fmtTok(t.threshold)} 阶梯档</span><span class="mono">$${fmtUsdShort(t.inputPerM)} / $${fmtUsdShort(t.cacheReadPerM)} / $${fmtUsdShort(t.outputPerM)}</span></div>`).join('')}`
+      : '';
+    const activeTierLabel = ap.tierActive && ap.tierThreshold ? `（>${fmtTok(ap.tierThreshold)} 阶梯）` : '';
+    const officialBadgeHtml = ap.providerOfficial ? `<span class="official-badge mini">官方</span>` : '';
+    const provRow = ap.providerName
+      ? `<div class="tip-row"><span>计价供应商</span><span class="prov-left">${officialBadgeHtml}<span>${esc(ap.providerName)}</span></span></div>`
       : '';
     tips.cost = `
-      <div class="tip-title">实时计价详情 · ${esc(sourceLabel(ap.source))}${ap.tierActive ? '（>200k 阶梯）' : ''}</div>
+      <div class="tip-title">实时计价详情 · ${esc(sourceLabel(ap.source))}${activeTierLabel}</div>
       <div class="tip-row"><span>命中规则</span><span class="mono">${esc(ap.matchedKey)}</span></div>
+      ${provRow}
       <div class="tip-row"><span>输入单价</span><span class="mono">$${fmtUsdShort(ap.inputPerM)} (¥${(ap.inputPerM * rate).toFixed(2)}) / 1M</span></div>
       <div class="tip-row"><span>缓存读取</span><span class="mono">$${fmtUsdShort(ap.cacheReadPerM)} (¥${(ap.cacheReadPerM * rate).toFixed(2)}) / 1M</span></div>
       <div class="tip-row"><span>输出单价</span><span class="mono">$${fmtUsdShort(ap.outputPerM)} (¥${(ap.outputPerM * rate).toFixed(2)}) / 1M</span></div>
-      ${tierNote}
+      ${tierRowsHtml}
       <div class="tip-sep"></div>
       <div class="tip-row"><span>换算汇率（${esc(rateSourceLabel(snap.rateSource))}）</span><span class="mono">1 USD = ${rate} CNY</span></div>
     `;
@@ -369,11 +481,13 @@ function buildTips(snap: Snapshot): Record<string, string> {
   const ctxWin = snap.ctxWindow ?? 0;
   const ctxRemain = Math.max(0, ctxWin - ctxUsed);
   let tierCtxRow = '';
-  if (ap && ap.hasTier) {
-    const th = ap.tierThreshold || 200000;
-    tierCtxRow = ap.tierActive
-      ? `<div class="tip-sep"></div><div class="tip-row"><span>阶梯计费状态</span><span class="mono warn-txt">已超过 ${fmtTok(th)} 高档阈值</span></div>`
-      : `<div class="tip-sep"></div><div class="tip-row"><span>距高档阶梯价</span><span class="mono">还剩 ${fmtTok(Math.max(0, th - ctxUsed))} tok</span></div>`;
+  if (ap && ap.tiers && ap.tiers.length > 0) {
+    const nextTier = ap.tiers.find((t) => ctxUsed <= t.threshold);
+    if (ap.tierActive && ap.tierThreshold) {
+      tierCtxRow = `<div class="tip-sep"></div><div class="tip-row"><span>阶梯计费状态</span><span class="mono warn-txt">已触发 &gt;${fmtTok(ap.tierThreshold)} 阶梯档</span></div>`;
+    } else if (nextTier) {
+      tierCtxRow = `<div class="tip-sep"></div><div class="tip-row"><span>距下一阶梯 (&gt;${fmtTok(nextTier.threshold)})</span><span class="mono">还剩 ${fmtTok(Math.max(0, nextTier.threshold - ctxUsed))} tok</span></div>`;
+    }
   }
   tips.ctx = `
     <div class="tip-title">上下文窗口明细</div>
@@ -462,7 +576,7 @@ function buildTips(snap: Snapshot): Record<string, string> {
       <div class="tip-row"><span>模型输出</span><span class="mono">${fmtNum(st.outTok)} tok</span></div>
       <div class="tip-sep"></div>
       <div class="tip-row"><span>缓存命中率</span><span class="mono">${st.cachePct.toFixed(1)}%</span></div>
-      <div class="tip-row"><span>单步估算${st.tierActive ? ' (>200k)' : ''}</span><span class="mono">${fmtCny(st.costCny)}</span></div>
+      <div class="tip-row"><span>单步估算${st.tierActive && st.tierThreshold ? ` (>${fmtTok(st.tierThreshold)})` : ''}</span><span class="mono">${fmtCny(st.costCny)}</span></div>
     `;
   }
 
@@ -512,6 +626,13 @@ function ensureShell(): void {
         <label class="check-chip"><input type="checkbox" data-sec="today" checked /><span>今日全部会话</span></label>
         <label class="check-chip"><input type="checkbox" data-sec="records" checked /><span>调用记录与模型</span></label>
       </div>
+      <div class="display-pagesize">
+        <span>每页调用条数（0 为自动贴合窗口）</span>
+        <div class="pagesize-controls">
+          <button id="pageSizeAutoBtn" type="button" class="active">自动</button>
+          <input id="pageSizeInput" class="mono" type="number" min="4" max="50" placeholder="自动" />
+        </div>
+      </div>
     </div>
     <div id="pricingDrawer" class="pricing-drawer hidden">
       <div class="drawer-head">
@@ -527,6 +648,15 @@ function ensureShell(): void {
         <label class="f-sm">
           <span id="pRateLabel" class="tip-target" data-tip="fx">汇率 ¥/$</span>
           <input id="pRate" type="number" step="0.0001" min="0.1" />
+        </label>
+      </div>
+      <div id="providerRow" class="drawer-row hidden">
+        <label class="f-wide">
+          <span>供应商（默认官方直连）</span>
+          <div id="providerSelectBox" class="prov-select">
+            <button id="pProviderBtn" type="button" class="prov-trigger"></button>
+            <div id="pProviderMenu" class="prov-menu hidden"></div>
+          </div>
         </label>
       </div>
       <div class="drawer-row four">
@@ -574,7 +704,38 @@ function ensureShell(): void {
       hideTip();
     }
   });
-  root.addEventListener('pointerdown', hideTip);
+  root.addEventListener('pointerdown', (e) => {
+    hideTip();
+    if (providerMenuOpen) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('#providerSelectBox')) {
+        closeProviderMenu();
+      }
+    }
+  });
+  window.addEventListener(
+    'scroll',
+    (e) => {
+      hideTip();
+      if (providerMenuOpen) {
+        const provMenu = document.getElementById('pProviderMenu');
+        const target = e.target as Node | null;
+        if (provMenu && target && (target === provMenu || provMenu.contains(target))) {
+          return;
+        }
+        closeProviderMenu();
+      }
+    },
+    true,
+  );
+  window.addEventListener('resize', () => {
+    hideTip();
+    if (providerMenuOpen) {
+      const btn = document.getElementById('pProviderBtn');
+      const menu = document.getElementById('pProviderMenu');
+      if (btn && menu) positionProviderMenu(btn, menu);
+    }
+  });
   root.addEventListener('click', (e) => {
     const el = (e.target as HTMLElement | null)?.closest('[data-action]') as HTMLElement | null;
     if (!el) return;
@@ -615,13 +776,17 @@ function ensureShell(): void {
     }
   });
   root.addEventListener('keydown', (e) => {
+    const ke = e as KeyboardEvent;
+    if (ke.key === 'Escape' && providerMenuOpen) {
+      closeProviderMenu();
+      return;
+    }
     const target = e.target as HTMLElement | null;
-    if (target && target.id === 'pageJumpInput' && (e as KeyboardEvent).key === 'Enter') {
+    if (target && target.id === 'pageJumpInput' && ke.key === 'Enter') {
       e.preventDefault();
       applyPageJump(target as HTMLInputElement);
     }
   });
-  window.addEventListener('scroll', hideTip, true);
 }
 
 function syncDraftUi(): void {
@@ -631,11 +796,97 @@ function syncDraftUi(): void {
   if (revertBtn) revertBtn.disabled = !pricingDirty;
 }
 
+function closeProviderMenu(): void {
+  providerMenuOpen = false;
+  document.getElementById('pProviderBtn')?.classList.remove('open');
+  document.getElementById('pProviderMenu')?.classList.add('hidden');
+}
+
+function positionProviderMenu(btn: HTMLElement, menu: HTMLElement): void {
+  const rect = btn.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const w = Math.max(rect.width, 220);
+  menu.style.width = `${Math.round(Math.min(w, vw - 16))}px`;
+  menu.style.left = `${Math.round(Math.max(8, Math.min(rect.left, vw - w - 8)))}px`;
+  const spaceBelow = vh - rect.bottom - 10;
+  const spaceAbove = rect.top - 10;
+  const menuH = Math.min(220, menu.scrollHeight || 180);
+  if (spaceBelow < menuH && spaceAbove > spaceBelow) {
+    menu.style.top = `${Math.round(Math.max(8, rect.top - menuH - 4))}px`;
+  } else {
+    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+  }
+}
+
+function syncProviderSelectUi(): void {
+  const row = document.getElementById('providerRow');
+  const btn = document.getElementById('pProviderBtn');
+  const menu = document.getElementById('pProviderMenu');
+  if (!row || !btn || !menu) return;
+  if (draftProviders.length === 0) {
+    row.classList.add('hidden');
+    closeProviderMenu();
+    btn.innerHTML = '';
+    menu.innerHTML = '';
+  } else {
+    row.classList.remove('hidden');
+    const active = draftProviders.find((p) => p.id === selectedProviderId) || draftProviders[0];
+    const activeBadge = active.isOfficial ? `<span class="official-badge">官方</span>` : '';
+    btn.innerHTML = `
+      <span class="prov-left">${activeBadge}<span class="prov-name">${esc(active.label)}</span></span>
+      <span class="prov-right mono">$${fmtUsdShort(active.inputPerM)}/$${fmtUsdShort(active.outputPerM)}<span class="prov-caret">▾</span></span>
+    `;
+    menu.innerHTML = draftProviders
+      .map((p) => {
+        const badge = p.isOfficial ? `<span class="official-badge">官方</span>` : '';
+        const isAct = p.id === active.id;
+        return `
+          <button type="button" class="prov-opt${isAct ? ' active' : ''}" data-prov-id="${esc(p.id)}">
+            <span class="prov-left">${badge}<span class="prov-name">${esc(p.label)}</span></span>
+            <span class="prov-opt-price mono">$${fmtUsdShort(p.inputPerM)}/$${fmtUsdShort(p.outputPerM)}</span>
+          </button>
+        `;
+      })
+      .join('');
+    btn.classList.toggle('open', providerMenuOpen);
+    menu.classList.toggle('hidden', !providerMenuOpen);
+    if (providerMenuOpen) {
+      positionProviderMenu(btn, menu);
+    }
+  }
+  window.requestAnimationFrame(recalcHostPageSize);
+}
+
+function applyProviderOptionToInputs(opt: ProviderOption): void {
+  selectedProviderId = opt.id;
+  draftProviderName = opt.label;
+  draftProviderOfficial = Boolean(opt.isOfficial);
+  draftTiers = opt.tiers ? [...opt.tiers] : [];
+  const inEl = document.getElementById('pIn') as HTMLInputElement | null;
+  const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
+  const outEl = document.getElementById('pOut') as HTMLInputElement | null;
+  const ctxKEl = document.getElementById('pCtxK') as HTMLInputElement | null;
+  if (inEl) inEl.value = String(opt.inputPerM);
+  if (cacheEl) cacheEl.value = String(opt.cacheReadPerM);
+  if (outEl) outEl.value = String(opt.outputPerM);
+  if (ctxKEl && opt.contextWindow) {
+    ctxKEl.value = String(Math.round(opt.contextWindow / 1000));
+  }
+  pricingDirty = true;
+}
+
 function populatePricingDrawer(snap: Snapshot | null): void {
   if (!snap) return;
   pricingDirty = false;
   syncedDraftRate = null;
+  draftProviders = [];
+  selectedProviderId = '';
+  closeProviderMenu();
   const ap = snap.activePricing;
+  draftTiers = ap?.tiers ? [...ap.tiers] : [];
+  draftProviderName = ap?.providerName || '';
+  draftProviderOfficial = Boolean(ap?.providerOfficial);
   const keyEl = document.getElementById('pModelKey') as HTMLInputElement | null;
   const inEl = document.getElementById('pIn') as HTMLInputElement | null;
   const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
@@ -656,11 +907,14 @@ function populatePricingDrawer(snap: Snapshot | null): void {
   if (rateLabel) rateLabel.textContent = `汇率(${rateSourceLabel(snap.rateSource)})`;
   if (modelInfo) {
     const curModel = snap.model || 'unknown';
+    const offBadge = ap?.providerOfficial ? `<span class="official-badge mini">官方</span>` : '';
+    const provSuffix = ap?.providerName ? ` · ${ap.providerName}` : '';
     const badge = ap
-      ? `<span class="price-src src-${ap.source}">${sourceLabel(ap.source)}</span>`
+      ? `<span class="drawer-meta-badges">${offBadge}<span class="price-src src-${ap.source}">${sourceLabel(ap.source)}${esc(provSuffix)}</span></span>`
       : '';
     modelInfo.innerHTML = `<span class="drawer-model-name">${esc(curModel)}</span>${badge}`;
   }
+  syncProviderSelectUi();
   updatePricingStatusText(snap);
   syncDraftUi();
 }
@@ -725,6 +979,14 @@ function syncToolbar(snap: Snapshot | null): void {
         cb.checked = visibleSections[key];
       }
     });
+    const psInput = document.getElementById('pageSizeInput') as HTMLInputElement | null;
+    const psAutoBtn = document.getElementById('pageSizeAutoBtn');
+    if (psInput && document.activeElement !== psInput) {
+      psInput.value = customPageSize > 0 ? String(customPageSize) : '';
+    }
+    if (psAutoBtn) {
+      psAutoBtn.classList.toggle('active', customPageSize === 0);
+    }
   }
 
   const pricingBtn = document.getElementById('pricingBtn');
@@ -737,7 +999,7 @@ function syncToolbar(snap: Snapshot | null): void {
   if (drawer) {
     drawer.classList.toggle('hidden', !pricingOpen);
     if (pricingOpen) {
-      if (!pricingDirty && snap) {
+      if (!pricingDirty && !providerMenuOpen && snap) {
         populatePricingDrawer(snap);
       } else {
         updatePricingStatusText(snap);
@@ -772,6 +1034,10 @@ function render(snap: Snapshot | null): void {
       today: snap.visibleSections.today ?? true,
       records: snap.visibleSections.records ?? true,
     };
+    if (typeof snap.pageSize === 'number') {
+      customPageSize = snap.pageSize <= 0 ? 0 : Math.max(4, Math.min(50, snap.pageSize));
+      dynamicPageSize = getBaseRows();
+    }
   }
   if (snap && snap.conversationId && snap.conversationId !== lastRenderedConvId) {
     lastRenderedConvId = snap.conversationId;
@@ -814,11 +1080,12 @@ function render(snap: Snapshot | null): void {
 
   const allSteps = snap.recentSteps || [];
   const filteredSteps = onlyCurrentTurn ? allSteps.filter((st) => st.inCurrentTurn) : allSteps;
-  const totalPages = Math.max(1, Math.ceil(filteredSteps.length / PAGE_SIZE));
+  const pageSize = getEffectivePageSize();
+  const totalPages = Math.max(1, Math.ceil(filteredSteps.length / pageSize));
   if (recordsPage > totalPages) recordsPage = totalPages;
   if (recordsPage < 1) recordsPage = 1;
-  const pageStart = (recordsPage - 1) * PAGE_SIZE;
-  const pageSteps = filteredSteps.slice(pageStart, pageStart + PAGE_SIZE);
+  const pageStart = (recordsPage - 1) * pageSize;
+  const pageSteps = filteredSteps.slice(pageStart, pageStart + pageSize);
 
   const stepsHtml = pageSteps
     .map((st) => {
@@ -826,8 +1093,8 @@ function render(snap: Snapshot | null): void {
       const miniTag =
         st.kind === 'checkpoint'
           ? '<span class="cp-mini">压缩</span>'
-          : st.tierActive
-            ? '<span class="tier-mini">200k+</span>'
+          : st.tierActive && st.tierThreshold
+            ? `<span class="tier-mini">${fmtTok(st.tierThreshold)}+</span>`
             : '';
       return `
       <tr class="${st.inCurrentTurn ? 'cur-turn' : ''}" data-tip="step-${st.seq}">
@@ -856,7 +1123,7 @@ function render(snap: Snapshot | null): void {
 
   const ap = snap.activePricing;
   const priceTag = ap
-    ? `<span class="price-src src-${ap.source}" data-tip="cost">${sourceLabel(ap.source)}</span>${ap.tierActive ? '<span class="tier-badge" data-tip="cost">&gt;200k</span>' : ''}`
+    ? `<span class="price-src src-${ap.source}" data-tip="cost">${sourceLabel(ap.source)}</span>${ap.providerOfficial ? '<span class="official-badge mini" data-tip="cost">官方</span>' : ''}${ap.tierActive && ap.tierThreshold ? `<span class="tier-badge" data-tip="cost">&gt;${fmtTok(ap.tierThreshold)}</span>` : ''}`
     : '';
   const priceSub = ap
     ? `$${fmtUsdShort(ap.inputPerM)}/${fmtUsdShort(ap.cacheReadPerM)}/${fmtUsdShort(ap.outputPerM)}`
@@ -957,7 +1224,7 @@ function render(snap: Snapshot | null): void {
 
     ${
       visibleSections.records
-        ? `<div class="steps-wrap">
+        ? `<div id="stepsWrap" class="steps-wrap">
       <div class="steps-title">
         <div class="steps-tabs">
           <button type="button" class="tab-btn${recordsTab === 'steps' ? ' active' : ''}" data-action="tab-steps">调用记录 (${allSteps.length})</button>
@@ -986,7 +1253,7 @@ function render(snap: Snapshot | null): void {
         </tbody>
       </table>
       ${
-        filteredSteps.length > PAGE_SIZE
+        filteredSteps.length > pageSize
           ? `<div class="pager">
         <button type="button" data-action="page-prev" ${recordsPage <= 1 ? 'disabled' : ''}>上一页</button>
         <span class="pager-jump mono">
@@ -1024,6 +1291,8 @@ function render(snap: Snapshot | null): void {
       tipEl.innerHTML = tipMap[activeTipKey];
     }
   }
+
+  window.requestAnimationFrame(recalcHostPageSize);
 }
 
 function applyRefreshInterval(rawVal: string): void {
@@ -1068,14 +1337,14 @@ function bindControls(): void {
     displayBtn.onclick = () => {
       displayOpen = !displayOpen;
       if (displayOpen) pricingOpen = false;
-      syncToolbar(latestSnap);
+      render(latestSnap);
     };
   }
   const closeDisplayBtn = document.getElementById('closeDisplayBtn');
   if (closeDisplayBtn) {
     closeDisplayBtn.onclick = () => {
       displayOpen = false;
-      syncToolbar(latestSnap);
+      render(latestSnap);
     };
   }
   const displayDrawer = document.getElementById('displayDrawer');
@@ -1090,11 +1359,51 @@ function bindControls(): void {
         void app
           .callServerTool({
             name: 'set_visible_sections',
-            arguments: { visibleSections },
+            arguments: { visibleSections, pageSize: customPageSize },
           })
           .catch(() => {});
       };
     });
+  }
+  const applyPageSizePref = (nextVal: number): void => {
+    const oldBase = getBaseRows();
+    customPageSize = nextVal <= 0 ? 0 : Math.max(4, Math.min(50, Math.round(nextVal)));
+    const newBase = getBaseRows();
+    if (calibratedBaseH !== null) {
+      calibratedBaseH += (newBase - oldBase) * lastRowH;
+    }
+    sectionsSynced = true;
+    recordsPage = 1;
+    render(latestSnap);
+    void app
+      .callServerTool({
+        name: 'set_visible_sections',
+        arguments: { visibleSections, pageSize: customPageSize },
+      })
+      .catch(() => {});
+  };
+  const psAutoBtn = document.getElementById('pageSizeAutoBtn');
+  if (psAutoBtn) {
+    psAutoBtn.onclick = () => {
+      applyPageSizePref(0);
+    };
+  }
+  const psInput = document.getElementById('pageSizeInput') as HTMLInputElement | null;
+  if (psInput) {
+    psInput.onchange = () => {
+      const raw = psInput.value.trim();
+      if (!raw) {
+        applyPageSizePref(0);
+        return;
+      }
+      const n = Number(raw);
+      applyPageSizePref(Number.isFinite(n) ? n : 0);
+    };
+    psInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        psInput.blur();
+      }
+    };
   }
   const pricingBtn = document.getElementById('pricingBtn');
   if (pricingBtn) {
@@ -1103,7 +1412,7 @@ function bindControls(): void {
       if (pricingOpen) displayOpen = false;
       pricingStatusMsg = '';
       if (pricingOpen) populatePricingDrawer(latestSnap);
-      syncToolbar(latestSnap);
+      render(latestSnap);
     };
   }
   const closePricingBtn = document.getElementById('closePricingBtn');
@@ -1113,7 +1422,7 @@ function bindControls(): void {
       pricingDirty = false;
       pricingStatusMsg = '';
       populatePricingDrawer(latestSnap);
-      syncToolbar(latestSnap);
+      render(latestSnap);
     };
   }
   const revertPricingBtn = document.getElementById('revertPricingBtn');
@@ -1121,6 +1430,32 @@ function bindControls(): void {
     revertPricingBtn.onclick = () => {
       pricingStatusMsg = '已撤销草稿，还原为当前已保存配置';
       populatePricingDrawer(latestSnap);
+    };
+  }
+  const provBtn = document.getElementById('pProviderBtn');
+  const provMenu = document.getElementById('pProviderMenu');
+  if (provBtn && provMenu) {
+    provBtn.onclick = () => {
+      if (draftProviders.length === 0) return;
+      providerMenuOpen = !providerMenuOpen;
+      syncProviderSelectUi();
+    };
+    provMenu.onclick = (e) => {
+      const optBtn = (e.target as HTMLElement | null)?.closest('[data-prov-id]') as HTMLElement | null;
+      if (!optBtn) return;
+      const pid = optBtn.getAttribute('data-prov-id') || '';
+      const opt = draftProviders.find((p) => p.id === pid);
+      closeProviderMenu();
+      if (opt) {
+        applyProviderOptionToInputs(opt);
+        syncProviderSelectUi();
+        const tierDesc = opt.tiers && opt.tiers.length > 0
+          ? `（含分段 ${opt.tiers.map((t) => `>${fmtTok(t.threshold)}`).join('/')}）`
+          : '';
+        pricingStatusMsg = `已选择供应商 ${opt.label}${opt.isOfficial ? ' [官方]' : ''}${tierDesc}。点「保存并重算」覆盖生效`;
+        updatePricingStatusText(latestSnap);
+        syncDraftUi();
+      }
     };
   }
   for (const id of ['pModelKey', 'pIn', 'pCache', 'pOut', 'pCtxK', 'pRate']) {
@@ -1157,6 +1492,9 @@ function bindControls(): void {
             contextWindow: Number.isFinite(ctxK) && ctxK >= 1 ? Math.round(ctxK * 1000) : undefined,
             usdToCny: Number.isFinite(usdToCny) ? usdToCny : 7.25,
             customRate: !isSyncedRate,
+            providerName: draftProviderName,
+            providerOfficial: draftProviderOfficial,
+            tiers: draftTiers,
           },
         });
         pricingDirty = false;
@@ -1195,29 +1533,49 @@ function bindControls(): void {
           fxProvider?: string;
           matchedModel?: {
             matchedKey: string;
+            providerName?: string;
+            providerOfficial?: boolean;
             inputPerM: number;
             cacheReadPerM: number;
             outputPerM: number;
             contextWindow?: number;
+            tiers?: PricingTier[];
+            providers?: ProviderOption[];
           } | null;
           error?: string;
         };
         if (sc.ok) {
           const parts: string[] = [];
           if (sc.matchedModel) {
-            const inEl = document.getElementById('pIn') as HTMLInputElement | null;
-            const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
-            const outEl = document.getElementById('pOut') as HTMLInputElement | null;
-            const ctxKEl = document.getElementById('pCtxK') as HTMLInputElement | null;
-            if (inEl) inEl.value = String(sc.matchedModel.inputPerM);
-            if (cacheEl) cacheEl.value = String(sc.matchedModel.cacheReadPerM);
-            if (outEl) outEl.value = String(sc.matchedModel.outputPerM);
-            if (ctxKEl && sc.matchedModel.contextWindow) {
-              ctxKEl.value = String(Math.round(sc.matchedModel.contextWindow / 1000));
+            draftProviders = sc.matchedModel.providers || [];
+            if (draftProviders.length > 0) {
+              applyProviderOptionToInputs(draftProviders[0]);
+            } else {
+              const inEl = document.getElementById('pIn') as HTMLInputElement | null;
+              const cacheEl = document.getElementById('pCache') as HTMLInputElement | null;
+              const outEl = document.getElementById('pOut') as HTMLInputElement | null;
+              const ctxKEl = document.getElementById('pCtxK') as HTMLInputElement | null;
+              if (inEl) inEl.value = String(sc.matchedModel.inputPerM);
+              if (cacheEl) cacheEl.value = String(sc.matchedModel.cacheReadPerM);
+              if (outEl) outEl.value = String(sc.matchedModel.outputPerM);
+              if (ctxKEl && sc.matchedModel.contextWindow) {
+                ctxKEl.value = String(Math.round(sc.matchedModel.contextWindow / 1000));
+              }
+              draftTiers = sc.matchedModel.tiers || [];
+              draftProviderName = sc.matchedModel.providerName || '';
+              draftProviderOfficial = Boolean(sc.matchedModel.providerOfficial);
+              pricingDirty = true;
             }
-            pricingDirty = true;
-            parts.push(`已预填在线价（命中 ${sc.matchedModel.matchedKey}）`);
+            syncProviderSelectUi();
+            const tierNote = draftTiers.length > 0
+              ? ` · 阶梯 ${draftTiers.map((t) => `>${fmtTok(t.threshold)}`).join('/')}`
+              : '';
+            const provNote = draftProviderName ? ` · ${draftProviderName}` : '';
+            parts.push(`已预填 ${sc.matchedModel.matchedKey}${provNote}${tierNote}`);
           } else {
+            draftProviders = [];
+            selectedProviderId = '';
+            syncProviderSelectUi();
             parts.push(`在线库暂未收录 ${queryKey || '当前模型'}（保留原单价）`);
           }
           if (typeof sc.usdToCny === 'number' && sc.usdToCny > 0) {
@@ -1302,6 +1660,7 @@ app.ontoolresult = (result) => {
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  applyHostDims(ctx);
 };
 
 async function init(): Promise<void> {
@@ -1310,6 +1669,7 @@ async function init(): Promise<void> {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  applyHostDims(ctx);
   setupPolling();
   // Trigger an initial fetch if ontoolresult hasn't arrived yet
   window.setTimeout(() => {
