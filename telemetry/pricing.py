@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from telemetry.timing import file_sig, load_json_safe, save_json_safe
+from telemetry.timing import JsonFileCache
 
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -22,6 +22,14 @@ FX_PRIMARY_URL = "https://open.er-api.com/v6/latest/USD"
 FX_FALLBACK_URL = "https://api.frankfurter.app/latest?from=USD&to=CNY"
 AUTO_SYNC_INTERVAL_S = 24 * 3600
 AUTO_SYNC_DELAY_S = 12.0
+
+DEFAULT_USD_TO_CNY = 7.25
+DEFAULT_MODEL_PRICING: dict[str, Any] = {
+    "input_per_m": 1.25,
+    "cache_read_per_m": 0.125,
+    "output_per_m": 10.0,
+    "context_window": 1_000_000,
+}
 
 _REGION_PREFIX_RE = re.compile(r"^(?:us|eu|apac|au|global|jp|kr|uk|ca)[./]", re.IGNORECASE)
 _NON_STANDARD_SUFFIX_RE = re.compile(
@@ -101,6 +109,13 @@ def _build_model_index(
     return lower_map, canon_map
 
 
+def _build_cfg_model_index(
+    cfg: dict[str, Any],
+) -> tuple[dict[str, tuple[str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
+    models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    return _build_model_index(models)
+
+
 def _match_from_index(
     model_name: str,
     lower_map: dict[str, tuple[str, dict[str, Any]]],
@@ -146,6 +161,9 @@ def extract_tiers(val: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract sorted dynamic pricing tiers from new `tiers` list or legacy `above_200k` dict."""
     tiers_out: list[dict[str, Any]] = []
     seen_thresholds: set[int] = set()
+    base_in = val.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"])
+    base_cache = val.get("cache_read_per_m", DEFAULT_MODEL_PRICING["cache_read_per_m"])
+    base_out = val.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"])
 
     raw_tiers = val.get("tiers")
     if isinstance(raw_tiers, list):
@@ -157,9 +175,9 @@ def extract_tiers(val: dict[str, Any]) -> list[dict[str, Any]]:
                 if th <= 0 or th in seen_thresholds:
                     continue
                 seen_thresholds.add(th)
-                in_val = t.get("input_per_m", t.get("inputPerM", val.get("input_per_m", 1.25)))
-                c_val = t.get("cache_read_per_m", t.get("cacheReadPerM", val.get("cache_read_per_m", 0.0)))
-                out_val = t.get("output_per_m", t.get("outputPerM", val.get("output_per_m", 10.0)))
+                in_val = t.get("input_per_m", t.get("inputPerM", base_in))
+                c_val = t.get("cache_read_per_m", t.get("cacheReadPerM", base_cache))
+                out_val = t.get("output_per_m", t.get("outputPerM", base_out))
                 tiers_out.append({
                     "threshold": th,
                     "input_per_m": round(max(0.0, float(in_val)), 4),
@@ -177,9 +195,9 @@ def extract_tiers(val: dict[str, Any]) -> list[dict[str, Any]]:
                 seen_thresholds.add(th)
                 tiers_out.append({
                     "threshold": th,
-                    "input_per_m": round(max(0.0, float(legacy.get("input_per_m", val.get("input_per_m", 1.25)))), 4),
-                    "cache_read_per_m": round(max(0.0, float(legacy.get("cache_read_per_m", val.get("cache_read_per_m", 0.0)))), 4),
-                    "output_per_m": round(max(0.0, float(legacy.get("output_per_m", val.get("output_per_m", 10.0)))), 4),
+                    "input_per_m": round(max(0.0, float(legacy.get("input_per_m", base_in))), 4),
+                    "cache_read_per_m": round(max(0.0, float(legacy.get("cache_read_per_m", base_cache))), 4),
+                    "output_per_m": round(max(0.0, float(legacy.get("output_per_m", base_out))), 4),
                 })
         except Exception:
             pass
@@ -220,14 +238,14 @@ def calc_cost_usd(
     matched_tier = select_tier(tiers, input_tok + cache_tok)
 
     if matched_tier is not None:
-        in_p = float(matched_tier.get("input_per_m", pricing.get("input_per_m", 1.25)))
-        cache_p = float(matched_tier.get("cache_read_per_m", pricing.get("cache_read_per_m", 0.0)))
-        out_p = float(matched_tier.get("output_per_m", pricing.get("output_per_m", 10.0)))
+        in_p = float(matched_tier.get("input_per_m", pricing.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"])))
+        cache_p = float(matched_tier.get("cache_read_per_m", pricing.get("cache_read_per_m", DEFAULT_MODEL_PRICING["cache_read_per_m"])))
+        out_p = float(matched_tier.get("output_per_m", pricing.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"])))
         return (input_tok * in_p + cache_tok * cache_p + output_tok * out_p) / 1_000_000.0, int(matched_tier["threshold"])
 
-    in_p = float(pricing.get("input_per_m", 1.25))
-    cache_p = float(pricing.get("cache_read_per_m", 0.125))
-    out_p = float(pricing.get("output_per_m", 10.0))
+    in_p = float(pricing.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"]))
+    cache_p = float(pricing.get("cache_read_per_m", DEFAULT_MODEL_PRICING["cache_read_per_m"]))
+    out_p = float(pricing.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"]))
     return (input_tok * in_p + cache_tok * cache_p + output_tok * out_p) / 1_000_000.0, 0
 
 
@@ -373,16 +391,125 @@ def _format_resolved_entry(val: dict[str, Any], source: str, matched_key: str) -
     else:
         pname, pofficial = _normalize_saved_provider(val.get("provider_name"), val.get("provider_official"))
     return {
-        "input_per_m": float(val.get("input_per_m", 1.25)),
-        "cache_read_per_m": float(val.get("cache_read_per_m", 0.125)),
-        "output_per_m": float(val.get("output_per_m", 10.0)),
-        "context_window": int(val.get("context_window", 1000000)),
+        "input_per_m": float(val.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"])),
+        "cache_read_per_m": float(val.get("cache_read_per_m", DEFAULT_MODEL_PRICING["cache_read_per_m"])),
+        "output_per_m": float(val.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"])),
+        "context_window": int(val.get("context_window", DEFAULT_MODEL_PRICING["context_window"])),
         "tiers": extract_tiers(val),
         "provider_name": pname,
         "provider_official": pofficial,
         "source": source,
         "matchedKey": matched_key,
     }
+
+
+def _parse_openrouter_models(payload: Any) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    models: dict[str, dict[str, Any]] = {}
+    canon_index: dict[str, str] = {}
+    for item in (payload or {}).get("data") or []:
+        raw_id = str(item.get("id") or "")
+        if _NON_STANDARD_SUFFIX_RE.search(raw_id) or _REGION_PREFIX_RE.match(raw_id):
+            continue
+        mid = normalize_model_key(raw_id)
+        pr = item.get("pricing") or {}
+        if not mid or not isinstance(pr, dict):
+            continue
+        try:
+            in_tok = float(pr.get("prompt") or 0)
+            out_tok = float(pr.get("completion") or 0)
+            if in_tok < 0 or out_tok < 0:
+                continue
+            cache_raw = pr.get("input_cache_read")
+            in_m = round(in_tok * 1_000_000, 4)
+            out_m = round(out_tok * 1_000_000, 4)
+            cache_m = round(max(0.0, float(cache_raw)) * 1_000_000, 4) if cache_raw not in (None, "") else 0.0
+            ctx = int(item.get("context_length") or DEFAULT_MODEL_PRICING["context_window"])
+            entry: dict[str, Any] = {
+                "input_per_m": in_m,
+                "cache_read_per_m": cache_m,
+                "output_per_m": out_m,
+                "context_window": max(1000, ctx),
+                "or_id": raw_id,
+                "provider_name": "OpenRouter",
+                "provider_official": False,
+            }
+            tiers = parse_openrouter_tiers(pr, in_m, cache_m, out_m)
+            if tiers:
+                entry["tiers"] = tiers
+            models[mid] = entry
+            canon_index.setdefault(canonical_version_key(mid), mid)
+        except Exception:
+            continue
+    return models, canon_index
+
+
+def _merge_litellm_models(
+    raw_lt: dict[str, Any],
+    models: dict[str, dict[str, Any]],
+    canon_index: dict[str, str],
+) -> int:
+    added = 0
+    lt_items = sorted(
+        raw_lt.items(),
+        key=lambda kv: (
+            1 if _REGION_PREFIX_RE.match(str(kv[0])) else 0,
+            1 if _NON_STANDARD_SUFFIX_RE.search(str(kv[0])) else 0,
+            0 if (isinstance(kv[1], dict) and str(kv[1].get("litellm_provider") or "").lower() in _OFFICIAL_LT_PROVIDERS) else 1,
+            1 if "/" in str(kv[0]) else 0,
+        ),
+    )
+    for raw_k, val in lt_items:
+        if not isinstance(val, dict):
+            continue
+        if _REGION_PREFIX_RE.match(str(raw_k)) or _NON_STANDARD_SUFFIX_RE.search(str(raw_k)):
+            continue
+        in_tok = val.get("input_cost_per_token")
+        out_tok = val.get("output_cost_per_token")
+        if in_tok is None or out_tok is None:
+            continue
+        mid = normalize_model_key(str(raw_k))
+        if not mid:
+            continue
+        try:
+            in_m = round(max(0.0, float(in_tok)) * 1_000_000, 4)
+            out_m = round(max(0.0, float(out_tok)) * 1_000_000, 4)
+            c_raw = val.get("cache_read_input_token_cost")
+            cache_m = round(max(0.0, float(c_raw)) * 1_000_000, 4) if c_raw is not None else 0.0
+            ctx = int(val.get("max_input_tokens") or val.get("max_tokens") or DEFAULT_MODEL_PRICING["context_window"])
+            lt_prov = str(val.get("litellm_provider") or "").strip()
+            is_official_lt = lt_prov.lower() in _OFFICIAL_LT_PROVIDERS
+            tiers = parse_litellm_tiers(val, in_m, cache_m, out_m)
+
+            canon = canonical_version_key(mid)
+            target_mid = mid if mid in models else canon_index.get(canon)
+            if target_mid and target_mid in models:
+                existing_m = models[target_mid]
+                if tiers and not existing_m.get("tiers"):
+                    existing_m["tiers"] = tiers
+                if is_official_lt:
+                    existing_m["input_per_m"] = in_m
+                    existing_m["output_per_m"] = out_m
+                    if c_raw is not None:
+                        existing_m["cache_read_per_m"] = cache_m
+                    existing_m["provider_name"] = _clean_provider_name(lt_prov, "")
+                    existing_m["provider_official"] = True
+            elif canon not in canon_index:
+                entry = {
+                    "input_per_m": in_m,
+                    "cache_read_per_m": cache_m,
+                    "output_per_m": out_m,
+                    "context_window": max(1000, ctx),
+                    "provider_name": _clean_provider_name(lt_prov, "") if lt_prov else "LiteLLM",
+                    "provider_official": bool(is_official_lt),
+                }
+                if tiers:
+                    entry["tiers"] = tiers
+                models[mid] = entry
+                canon_index[canon] = mid
+                added += 1
+        except Exception:
+            continue
+    return added
 
 
 class PricingCatalog:
@@ -397,8 +524,6 @@ class PricingCatalog:
         auto_sync_delay_s: float = AUTO_SYNC_DELAY_S,
         fetcher: Callable[[str, float], Any] | None = None,
     ) -> None:
-        self._pricing_path = Path(pricing_path)
-        self._online_path = Path(online_path)
         self._auto_sync_interval_s = float(auto_sync_interval_s)
         self._auto_sync_delay_s = float(auto_sync_delay_s)
         self._fetcher = fetcher if fetcher is not None else default_fetch_json
@@ -408,50 +533,20 @@ class PricingCatalog:
         self._sync_exec_lock = threading.Lock()
         self._auto_sync_started = False
 
-        self._local_cache: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": ({}, {})}
-        self._online_cache: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": ({}, {})}
+        self._local_cache = JsonFileCache(pricing_path, _build_cfg_model_index)
+        self._online_cache = JsonFileCache(online_path, _build_cfg_model_index)
         self._resolved_cache: dict[tuple[Any, Any, str], dict[str, Any]] = {}
         self._resolved_sig: tuple[Any, Any] | None = None
 
-    def _load_bundle(
-        self,
-        path: Path,
-        slot: dict[str, Any],
-    ) -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
-        with self._lock:
-            rev = int(slot.get("rev") or 0)
-            sig = file_sig(path, rev)
-            if sig[0] == 0:
-                empty_idx: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
-                if slot.get("sig") != sig:
-                    slot["sig"] = sig
-                    slot["data"] = {}
-                    slot["index"] = empty_idx
-                return {}, sig, empty_idx
-            if slot.get("sig") == sig and slot.get("index") is not None:
-                return slot["data"], sig, slot["index"]
-            data = load_json_safe(path, {})
-            if not isinstance(data, dict):
-                data = {}
-            models = data.get("models") if isinstance(data.get("models"), dict) else {}
-            index = _build_model_index(models)
-            slot["sig"] = sig
-            slot["data"] = data
-            slot["index"] = index
-            return data, sig, index
-
     def signatures(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         """Return `(local_sig, online_sig)` so callers can key downstream caches cleanly."""
-        with self._lock:
-            _, p_sig, _ = self._load_bundle(self._pricing_path, self._local_cache)
-            _, o_sig, _ = self._load_bundle(self._online_path, self._online_cache)
-            return p_sig, o_sig
+        return self._local_cache.signature(), self._online_cache.signature()
 
     def resolve(self, model_name: str) -> dict[str, Any]:
         """Resolve pricing with priority: local `pricing.json` -> online cache -> local `default`."""
         with self._lock:
-            local_cfg, p_sig, local_idx = self._load_bundle(self._pricing_path, self._local_cache)
-            _, o_sig, online_idx = self._load_bundle(self._online_path, self._online_cache)
+            local_cfg, p_sig, local_idx = self._local_cache.load()
+            _, o_sig, online_idx = self._online_cache.load()
             pair_sig = (p_sig, o_sig)
             if self._resolved_sig != pair_sig:
                 self._resolved_cache.clear()
@@ -479,12 +574,12 @@ class PricingCatalog:
 
     def resolve_usd_to_cny(self) -> tuple[float, str]:
         """Priority: explicit user custom rate -> synced online rate -> local fallback -> 7.25."""
-        pricing_cfg, _, _ = self._load_bundle(self._pricing_path, self._local_cache)
-        online_cfg, _, _ = self._load_bundle(self._online_path, self._online_cache)
+        pricing_cfg, _, _ = self._local_cache.load()
+        online_cfg, _, _ = self._online_cache.load()
 
         if pricing_cfg.get("usd_to_cny_custom"):
             try:
-                r = float(pricing_cfg.get("usd_to_cny") or 7.25)
+                r = float(pricing_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
                 if 0.1 <= r <= 1000:
                     return round(r, 4), "custom"
             except Exception:
@@ -496,15 +591,15 @@ class PricingCatalog:
         except Exception:
             pass
         try:
-            fallback_r = float(pricing_cfg.get("usd_to_cny") or 7.25)
+            fallback_r = float(pricing_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
             if 0.1 <= fallback_r <= 1000:
                 return round(fallback_r, 4), "default"
         except Exception:
             pass
-        return 7.25, "default"
+        return DEFAULT_USD_TO_CNY, "default"
 
     def online_meta(self) -> dict[str, Any]:
-        online_cfg, _, _ = self._load_bundle(self._online_path, self._online_cache)
+        online_cfg, _, _ = self._online_cache.load()
         return {
             "provider": online_cfg.get("provider") or "",
             "count": int(online_cfg.get("count") or 0),
@@ -546,64 +641,63 @@ class PricingCatalog:
         return active, payload
 
     def save_override(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Persist custom FX rate and/or per-model pricing override to `pricing.json`."""
-        cfg = load_json_safe(self._pricing_path, {})
-        if not isinstance(cfg, dict):
-            cfg = {}
-        if not isinstance(cfg.get("models"), dict):
-            cfg["models"] = {}
-
-        if "usdToCny" in args and args["usdToCny"] is not None:
-            rate = float(args["usdToCny"])
-            if 0.1 <= rate <= 1000:
-                cfg["usd_to_cny"] = round(rate, 4)
-                cfg["usd_to_cny_custom"] = bool(args.get("customRate", True))
-
+        """Persist custom FX rate and/or per-model pricing override to `pricing.json` under lock."""
         model_key = str(args.get("modelKey") or "").strip()
-        if model_key:
-            existing = cfg["models"].get(model_key) if isinstance(cfg["models"].get(model_key), dict) else {}
-            in_m = max(0.0, float(args.get("inputPerM", existing.get("input_per_m", 1.25))))
-            cache_m = max(0.0, float(args.get("cacheReadPerM", existing.get("cache_read_per_m", 0.125))))
-            out_m = max(0.0, float(args.get("outputPerM", existing.get("output_per_m", 10.0))))
-            ctx_win = int(args.get("contextWindow") or existing.get("context_window") or 1000000)
-            entry: dict[str, Any] = {
-                "input_per_m": round(in_m, 4),
-                "cache_read_per_m": round(cache_m, 4),
-                "output_per_m": round(out_m, 4),
-                "context_window": max(1000, ctx_win),
-            }
-            provider_name = str(
-                args.get("providerName") if args.get("providerName") is not None else existing.get("provider_name") or ""
-            ).strip()
-            if provider_name:
-                entry["provider_name"] = provider_name
-            if "providerOfficial" in args:
-                entry["provider_official"] = bool(args["providerOfficial"])
-            elif "provider_official" in existing:
-                entry["provider_official"] = bool(existing.get("provider_official"))
 
-            raw_tiers = args.get("tiers")
-            if isinstance(raw_tiers, list):
-                parsed_tiers = extract_tiers({
-                    "tiers": raw_tiers,
-                    "input_per_m": in_m,
-                    "cache_read_per_m": cache_m,
-                    "output_per_m": out_m,
-                })
-                if parsed_tiers:
-                    entry["tiers"] = parsed_tiers
-            else:
-                existing_tiers = extract_tiers(existing)
-                if existing_tiers:
-                    entry["tiers"] = existing_tiers
-            cfg["models"][model_key] = entry
+        def _apply(cfg: dict[str, Any]) -> float:
+            if not isinstance(cfg.get("models"), dict):
+                cfg["models"] = {}
 
-        save_json_safe(self._pricing_path, cfg)
+            if "usdToCny" in args and args["usdToCny"] is not None:
+                rate = float(args["usdToCny"])
+                if 0.1 <= rate <= 1000:
+                    cfg["usd_to_cny"] = round(rate, 4)
+                    cfg["usd_to_cny_custom"] = bool(args.get("customRate", True))
+
+            if model_key:
+                existing = cfg["models"].get(model_key) if isinstance(cfg["models"].get(model_key), dict) else {}
+                in_m = max(0.0, float(args.get("inputPerM", existing.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"]))))
+                cache_m = max(0.0, float(args.get("cacheReadPerM", existing.get("cache_read_per_m", DEFAULT_MODEL_PRICING["cache_read_per_m"]))))
+                out_m = max(0.0, float(args.get("outputPerM", existing.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"]))))
+                ctx_win = int(args.get("contextWindow") or existing.get("context_window") or DEFAULT_MODEL_PRICING["context_window"])
+                entry: dict[str, Any] = {
+                    "input_per_m": round(in_m, 4),
+                    "cache_read_per_m": round(cache_m, 4),
+                    "output_per_m": round(out_m, 4),
+                    "context_window": max(1000, ctx_win),
+                }
+                provider_name = str(
+                    args.get("providerName") if args.get("providerName") is not None else existing.get("provider_name") or ""
+                ).strip()
+                if provider_name:
+                    entry["provider_name"] = provider_name
+                if "providerOfficial" in args:
+                    entry["provider_official"] = bool(args["providerOfficial"])
+                elif "provider_official" in existing:
+                    entry["provider_official"] = bool(existing.get("provider_official"))
+
+                raw_tiers = args.get("tiers")
+                if isinstance(raw_tiers, list):
+                    parsed_tiers = extract_tiers({
+                        "tiers": raw_tiers,
+                        "input_per_m": in_m,
+                        "cache_read_per_m": cache_m,
+                        "output_per_m": out_m,
+                    })
+                    if parsed_tiers:
+                        entry["tiers"] = parsed_tiers
+                else:
+                    existing_tiers = extract_tiers(existing)
+                    if existing_tiers:
+                        entry["tiers"] = existing_tiers
+                cfg["models"][model_key] = entry
+
+            return float(cfg.get("usd_to_cny", DEFAULT_USD_TO_CNY))
+
         with self._lock:
-            self._local_cache["rev"] = int(self._local_cache.get("rev") or 0) + 1
-            self._local_cache["sig"] = None
+            saved_rate = self._local_cache.mutate(_apply)
             self._resolved_cache.clear()
-        return {"ok": True, "modelKey": model_key, "usdToCny": cfg.get("usd_to_cny", 7.25)}
+        return {"ok": True, "modelKey": model_key, "usdToCny": saved_rate}
 
     def fetch_usd_to_cny(self) -> tuple[float | None, str]:
         for url, label in ((FX_PRIMARY_URL, "open.er-api"), (FX_FALLBACK_URL, "frankfurter")):
@@ -627,6 +721,7 @@ class PricingCatalog:
         providers: list[dict[str, Any]] = []
         seen_sigs: set[tuple[str, float, float, float]] = set()
         or_slug = str(matched_val.get("or_id") or "")
+        fallback_ctx = int(matched_val.get("context_window") or DEFAULT_MODEL_PRICING["context_window"])
 
         if or_slug:
             try:
@@ -651,7 +746,7 @@ class PricingCatalog:
                     tag_tail = tag.split("/")[-1] if "/" in tag else ""
                     is_spec = tag_tail.lower() in ("flex", "priority", "batch")
                     label = _clean_provider_name(pname, tag) + (f" [{tag_tail}]" if is_spec else "")
-                    ctx_w = int(ep.get("context_length") or matched_val.get("context_window") or 1000000)
+                    ctx_w = int(ep.get("context_length") or fallback_ctx)
                     tiers = parse_openrouter_tiers(pr, in_m, cache_m, out_m)
                     if not tiers and matched_val.get("tiers"):
                         tiers = list(matched_val.get("tiers") or [])
@@ -685,7 +780,7 @@ class PricingCatalog:
                 lt_prov = str(val.get("litellm_provider") or "").strip()
                 is_off = lt_prov.lower() in _OFFICIAL_LT_PROVIDERS and not _NON_STANDARD_SUFFIX_RE.search(str(raw_k))
                 label = _clean_provider_name(lt_prov or str(raw_k), "")
-                ctx_w = int(val.get("max_input_tokens") or val.get("max_tokens") or matched_val.get("context_window") or 1000000)
+                ctx_w = int(val.get("max_input_tokens") or val.get("max_tokens") or fallback_ctx)
                 tiers = parse_litellm_tiers(val, in_m, cache_m, out_m)
                 if not tiers and matched_val.get("tiers") and abs(in_m - float(matched_val.get("input_per_m") or 0)) < 1e-6:
                     tiers = list(matched_val.get("tiers") or [])
@@ -702,10 +797,10 @@ class PricingCatalog:
                     "cached:default",
                     str(matched_val.get("provider_name") or "在线参考价"),
                     False,
-                    float(matched_val.get("input_per_m", 1.25)),
+                    float(matched_val.get("input_per_m", DEFAULT_MODEL_PRICING["input_per_m"])),
                     float(matched_val.get("cache_read_per_m", 0.0)),
-                    float(matched_val.get("output_per_m", 10.0)),
-                    int(matched_val.get("context_window", 1000000)),
+                    float(matched_val.get("output_per_m", DEFAULT_MODEL_PRICING["output_per_m"])),
+                    fallback_ctx,
                     list(matched_val.get("tiers") or []),
                 )
             )
@@ -718,8 +813,8 @@ class PricingCatalog:
         providers.sort(key=_sort_key)
         return providers
 
-    def sync_online(self, model_query: str = "") -> dict[str, Any]:
-        """Fetch public API pricing + live USD/CNY FX rate, cache atomically, and resolve provider choices."""
+    def sync_catalog(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Synchronize FX rate + public pricing catalog atomically to disk. Returns `(summary, lt_payload)`."""
         models: dict[str, dict[str, Any]] = {}
         canon_index: dict[str, str] = {}
         provider = ""
@@ -729,40 +824,7 @@ class PricingCatalog:
 
         try:
             payload = self._fetcher(OPENROUTER_MODELS_URL, 8.0)
-            for item in (payload or {}).get("data") or []:
-                raw_id = str(item.get("id") or "")
-                if _NON_STANDARD_SUFFIX_RE.search(raw_id) or _REGION_PREFIX_RE.match(raw_id):
-                    continue
-                mid = normalize_model_key(raw_id)
-                pr = item.get("pricing") or {}
-                if not mid or not isinstance(pr, dict):
-                    continue
-                try:
-                    in_tok = float(pr.get("prompt") or 0)
-                    out_tok = float(pr.get("completion") or 0)
-                    if in_tok < 0 or out_tok < 0:
-                        continue
-                    cache_raw = pr.get("input_cache_read")
-                    in_m = round(in_tok * 1_000_000, 4)
-                    out_m = round(out_tok * 1_000_000, 4)
-                    cache_m = round(max(0.0, float(cache_raw)) * 1_000_000, 4) if cache_raw not in (None, "") else 0.0
-                    ctx = int(item.get("context_length") or 1000000)
-                    entry: dict[str, Any] = {
-                        "input_per_m": in_m,
-                        "cache_read_per_m": cache_m,
-                        "output_per_m": out_m,
-                        "context_window": max(1000, ctx),
-                        "or_id": raw_id,
-                        "provider_name": "OpenRouter",
-                        "provider_official": False,
-                    }
-                    tiers = parse_openrouter_tiers(pr, in_m, cache_m, out_m)
-                    if tiers:
-                        entry["tiers"] = tiers
-                    models[mid] = entry
-                    canon_index.setdefault(canonical_version_key(mid), mid)
-                except Exception:
-                    continue
+            models, canon_index = _parse_openrouter_models(payload)
             if models:
                 provider = "OpenRouter"
         except Exception as exc:
@@ -773,67 +835,7 @@ class PricingCatalog:
             raw_lt = self._fetcher(LITELLM_PRICES_URL, 8.0)
             if isinstance(raw_lt, dict):
                 lt_payload = raw_lt
-                added_from_litellm = 0
-                lt_items = sorted(
-                    raw_lt.items(),
-                    key=lambda kv: (
-                        1 if _REGION_PREFIX_RE.match(str(kv[0])) else 0,
-                        1 if _NON_STANDARD_SUFFIX_RE.search(str(kv[0])) else 0,
-                        0 if (isinstance(kv[1], dict) and str(kv[1].get("litellm_provider") or "").lower() in _OFFICIAL_LT_PROVIDERS) else 1,
-                        1 if "/" in str(kv[0]) else 0,
-                    ),
-                )
-                for raw_k, val in lt_items:
-                    if not isinstance(val, dict):
-                        continue
-                    if _REGION_PREFIX_RE.match(str(raw_k)) or _NON_STANDARD_SUFFIX_RE.search(str(raw_k)):
-                        continue
-                    in_tok = val.get("input_cost_per_token")
-                    out_tok = val.get("output_cost_per_token")
-                    if in_tok is None or out_tok is None:
-                        continue
-                    mid = normalize_model_key(str(raw_k))
-                    if not mid:
-                        continue
-                    try:
-                        in_m = round(max(0.0, float(in_tok)) * 1_000_000, 4)
-                        out_m = round(max(0.0, float(out_tok)) * 1_000_000, 4)
-                        c_raw = val.get("cache_read_input_token_cost")
-                        cache_m = round(max(0.0, float(c_raw)) * 1_000_000, 4) if c_raw is not None else 0.0
-                        ctx = int(val.get("max_input_tokens") or val.get("max_tokens") or 1000000)
-                        lt_prov = str(val.get("litellm_provider") or "").strip()
-                        is_official_lt = lt_prov.lower() in _OFFICIAL_LT_PROVIDERS
-                        tiers = parse_litellm_tiers(val, in_m, cache_m, out_m)
-
-                        canon = canonical_version_key(mid)
-                        target_mid = mid if mid in models else canon_index.get(canon)
-                        if target_mid and target_mid in models:
-                            existing_m = models[target_mid]
-                            if tiers and not existing_m.get("tiers"):
-                                existing_m["tiers"] = tiers
-                            if is_official_lt:
-                                existing_m["input_per_m"] = in_m
-                                existing_m["output_per_m"] = out_m
-                                if c_raw is not None:
-                                    existing_m["cache_read_per_m"] = cache_m
-                                existing_m["provider_name"] = _clean_provider_name(lt_prov, "")
-                                existing_m["provider_official"] = True
-                        elif canon not in canon_index:
-                            entry = {
-                                "input_per_m": in_m,
-                                "cache_read_per_m": cache_m,
-                                "output_per_m": out_m,
-                                "context_window": max(1000, ctx),
-                                "provider_name": _clean_provider_name(lt_prov, "") if lt_prov else "LiteLLM",
-                                "provider_official": bool(is_official_lt),
-                            }
-                            if tiers:
-                                entry["tiers"] = tiers
-                            models[mid] = entry
-                            canon_index[canon] = mid
-                            added_from_litellm += 1
-                    except Exception:
-                        continue
+                added_from_litellm = _merge_litellm_models(raw_lt, models, canon_index)
                 if not provider and models:
                     provider = "LiteLLM"
                 elif provider and added_from_litellm > 0:
@@ -843,50 +845,26 @@ class PricingCatalog:
                 errors.append(f"LiteLLM: {exc}")
 
         if not models and fx_rate is None:
-            return {"ok": False, "error": "; ".join(errors) or "无法拉取在线价格与汇率"}
+            return {"ok": False, "error": "; ".join(errors) or "无法拉取在线价格与汇率"}, None
 
         with self._sync_exec_lock:
-            existing_online, _, _ = self._load_bundle(self._online_path, self._online_cache)
+            existing_online, _, _ = self._online_cache.load()
             final_models = models if models else (existing_online.get("models") or {})
             final_fx = fx_rate if fx_rate is not None else existing_online.get("usdToCny")
             final_fx_provider = fx_provider or existing_online.get("fxProvider") or ""
             final_provider = provider or existing_online.get("provider") or ""
             synced_at = int(time.time() * 1000)
 
-            save_json_safe(
-                self._online_path,
-                {
-                    "provider": final_provider,
-                    "syncedAt": synced_at,
-                    "count": len(final_models),
-                    "usdToCny": final_fx,
-                    "fxProvider": final_fx_provider,
-                    "models": final_models,
-                },
-            )
+            self._online_cache.save({
+                "provider": final_provider,
+                "syncedAt": synced_at,
+                "count": len(final_models),
+                "usdToCny": final_fx,
+                "fxProvider": final_fx_provider,
+                "models": final_models,
+            })
             with self._lock:
-                self._online_cache["rev"] = int(self._online_cache.get("rev") or 0) + 1
-                self._online_cache["sig"] = None
                 self._resolved_cache.clear()
-
-        matched_model = None
-        if model_query and final_models:
-            hit = _match_from_map(model_query, final_models)
-            if hit:
-                mk, mv = hit
-                providers_list = self._collect_model_providers(model_query, mk, mv, lt_payload)
-                default_prov = providers_list[0]
-                matched_model = {
-                    "matchedKey": mk,
-                    "providerName": default_prov["label"],
-                    "providerOfficial": bool(default_prov.get("isOfficial")),
-                    "inputPerM": default_prov["inputPerM"],
-                    "cacheReadPerM": default_prov["cacheReadPerM"],
-                    "outputPerM": default_prov["outputPerM"],
-                    "contextWindow": default_prov["contextWindow"],
-                    "tiers": default_prov["tiers"],
-                    "providers": providers_list,
-                }
 
         return {
             "ok": True,
@@ -894,14 +872,53 @@ class PricingCatalog:
             "count": len(final_models),
             "usdToCny": final_fx,
             "fxProvider": final_fx_provider,
-            "matchedModel": matched_model,
-            "queriedModel": model_query,
             "syncedAt": synced_at,
+        }, lt_payload
+
+    def lookup_providers(
+        self,
+        model_query: str,
+        lt_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Match `model_query` against cached online catalog and return serialized provider options."""
+        if not model_query:
+            return None
+        online_cfg, _, _ = self._online_cache.load()
+        final_models = online_cfg.get("models") if isinstance(online_cfg.get("models"), dict) else {}
+        if not final_models:
+            return None
+        hit = _match_from_map(model_query, final_models)
+        if not hit:
+            return None
+        mk, mv = hit
+        providers_list = self._collect_model_providers(model_query, mk, mv, lt_payload)
+        default_prov = providers_list[0]
+        return {
+            "matchedKey": mk,
+            "providerName": default_prov["label"],
+            "providerOfficial": bool(default_prov.get("isOfficial")),
+            "inputPerM": default_prov["inputPerM"],
+            "cacheReadPerM": default_prov["cacheReadPerM"],
+            "outputPerM": default_prov["outputPerM"],
+            "contextWindow": default_prov["contextWindow"],
+            "tiers": default_prov["tiers"],
+            "providers": providers_list,
+        }
+
+    def sync_online(self, model_query: str = "") -> dict[str, Any]:
+        """Fetch public API pricing + FX rate, cache atomically, and optionally resolve provider choices."""
+        summary, lt_payload = self.sync_catalog()
+        if not summary.get("ok"):
+            return summary
+        return {
+            **summary,
+            "matchedModel": self.lookup_providers(model_query, lt_payload=lt_payload),
+            "queriedModel": model_query,
         }
 
     def maybe_trigger_background_sync(self) -> None:
         """Schedule delayed background sync of online FX/prices once per 24h without contending startup."""
-        online_cfg, _, _ = self._load_bundle(self._online_path, self._online_cache)
+        online_cfg, _, _ = self._online_cache.load()
         synced_at_ms = int((online_cfg or {}).get("syncedAt") or 0)
         has_fx = float((online_cfg or {}).get("usdToCny") or 0) > 0
         if synced_at_ms > 0 and has_fx and (time.time() - synced_at_ms / 1000.0) < self._auto_sync_interval_s:
@@ -913,12 +930,12 @@ class PricingCatalog:
 
         def _worker() -> None:
             try:
-                latest, _, _ = self._load_bundle(self._online_path, self._online_cache)
+                latest, _, _ = self._online_cache.load()
                 s_ms = int((latest or {}).get("syncedAt") or 0)
                 s_fx = float((latest or {}).get("usdToCny") or 0) > 0
                 if s_ms > 0 and s_fx and (time.time() - s_ms / 1000.0) < self._auto_sync_interval_s:
                     return
-                self.sync_online()
+                self.sync_catalog()
             except Exception:
                 pass
 
