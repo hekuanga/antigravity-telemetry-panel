@@ -9,10 +9,7 @@ import os
 import re
 import sqlite3
 import sys
-import threading
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +18,10 @@ PLUGIN_ROOT = Path(__file__).resolve().parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
+from telemetry.pricing import PricingCatalog, calc_cost_usd  # noqa: E402
 from telemetry.timing import (  # noqa: E402
     compute_turn_metrics,
+    file_sig,
     get_cached_transcript,
     load_json_safe,
     parse_iso_ts,
@@ -41,30 +40,13 @@ APP_URI = "ui://telemetry/panel.html"
 MIN_REFRESH_MS = 500
 MAX_REFRESH_MS = 60000
 DEFAULT_REFRESH_MS = 3000
-
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
-LITELLM_PRICES_URL = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-)
-FX_PRIMARY_URL = "https://open.er-api.com/v6/latest/USD"
-FX_FALLBACK_URL = "https://api.frankfurter.app/latest?from=USD&to=CNY"
-AUTO_SYNC_INTERVAL_S = 24 * 3600
-AUTO_SYNC_DELAY_S = 12.0
 DEFAULT_LITE_STEPS = 20
+
+PRICING_CATALOG = PricingCatalog(PRICING_PATH, ONLINE_PRICING_PATH)
 
 _TODAY_CACHE: dict[str, Any] = {"ts": 0.0, "sig": None, "data": None}
 _TODAY_FILE_CACHE: dict[str, tuple[str, int, int, Any, Any, float, int, bool]] = {}
-
-_ONLINE_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
-_PRICING_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
 _SETTINGS_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}}
-_RESOLVED_PRICING_CACHE: dict[tuple[Any, Any, str], dict[str, Any]] = {}
-_RESOLVED_CACHE_SIG: tuple[Any, Any] | None = None
-
-_AUTO_SYNC_LOCK = threading.Lock()
-_SYNC_EXEC_LOCK = threading.Lock()
-_CACHE_LOCK = threading.RLock()
-_AUTO_SYNC_STARTED = False
 
 ALL_MODULE_IDS = ("hero", "context", "session", "today", "records")
 
@@ -93,16 +75,8 @@ def _normalize_module_order(raw_order: Any) -> list[str]:
     return out
 
 
-def _file_sig(path: Path, rev: int = 0) -> tuple[int, int, int]:
-    try:
-        st = path.stat()
-        return (int(st.st_mtime_ns), int(st.st_size), rev)
-    except Exception:
-        return (0, 0, rev)
-
-
 def load_settings_cached() -> dict[str, Any]:
-    sig = _file_sig(SETTINGS_PATH, int(_SETTINGS_CACHE.get("rev") or 0))
+    sig = file_sig(SETTINGS_PATH, int(_SETTINGS_CACHE.get("rev") or 0))
     if sig[0] == 0:
         _SETTINGS_CACHE["sig"] = sig
         _SETTINGS_CACHE["data"] = {}
@@ -247,908 +221,6 @@ def set_refresh_interval_ms(ms: int) -> int:
     return clamped
 
 
-def _load_pricing_bundle() -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
-    with _CACHE_LOCK:
-        rev = int(_PRICING_CACHE.get("rev") or 0)
-        sig = _file_sig(PRICING_PATH, rev)
-        if _PRICING_CACHE.get("sig") == sig and _PRICING_CACHE.get("index") is not None:
-            return _PRICING_CACHE["data"], sig, _PRICING_CACHE["index"]
-        data = load_json_safe(PRICING_PATH, {}) if sig[0] > 0 else {}
-        if not isinstance(data, dict):
-            data = {}
-        models = data.get("models") if isinstance(data.get("models"), dict) else {}
-        index = _build_model_index(models)
-        _PRICING_CACHE["sig"] = sig
-        _PRICING_CACHE["data"] = data
-        _PRICING_CACHE["index"] = index
-        return data, sig, index
-
-
-def _load_online_bundle() -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
-    with _CACHE_LOCK:
-        rev = int(_ONLINE_CACHE.get("rev") or 0)
-        sig = _file_sig(ONLINE_PRICING_PATH, rev)
-        if sig[0] == 0:
-            empty_idx: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
-            if _ONLINE_CACHE.get("sig") != sig:
-                _ONLINE_CACHE["sig"] = sig
-                _ONLINE_CACHE["data"] = {}
-                _ONLINE_CACHE["index"] = empty_idx
-            return {}, sig, empty_idx
-        if _ONLINE_CACHE.get("sig") == sig and _ONLINE_CACHE.get("index") is not None:
-            return _ONLINE_CACHE["data"], sig, _ONLINE_CACHE["index"]
-        data = load_json_safe(ONLINE_PRICING_PATH, {})
-        if not isinstance(data, dict):
-            data = {}
-        models = data.get("models") if isinstance(data.get("models"), dict) else {}
-        index = _build_model_index(models)
-        _ONLINE_CACHE["sig"] = sig
-        _ONLINE_CACHE["data"] = data
-        _ONLINE_CACHE["index"] = index
-        return data, sig, index
-
-
-def load_online_pricing() -> dict[str, Any]:
-    data, _, _ = _load_online_bundle()
-    return data
-
-
-_REGION_PREFIX_RE = re.compile(
-    r"^(?:us|eu|apac|au|global|jp|kr|uk|ca)[./]",
-    re.IGNORECASE,
-)
-_NON_STANDARD_SUFFIX_RE = re.compile(
-    r"(?::(?:free|beta|extended|thinking|nitro|floor|exacto|batch|online)|(?:_|-)flex|(?:_|-)priority|(?:_|-)batches|(?:_|-)ultrafast)$",
-    re.IGNORECASE,
-)
-_ABOVE_K_INPUT_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
-_VERSION_DOT_RE = re.compile(r"(?<=\d)\.(?=\d)")
-_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|max|minimal|thinking)$")
-
-
-def _normalize_model_key(name: str) -> str:
-    s = (name or "").strip().lower()
-    if "/" in s:
-        s = s.rsplit("/", 1)[-1]
-    if ":" in s:
-        s = s.split(":", 1)[0]
-    return s
-
-
-def _canonical_version_key(name: str) -> str:
-    """Unify dot/dash version separators (e.g. claude-sonnet-4.5 == claude-sonnet-4-5)."""
-    return _VERSION_DOT_RE.sub("-", _normalize_model_key(name))
-
-
-def _strip_effort_suffix(name: str) -> str:
-    return _EFFORT_SUFFIX_RE.sub("", name)
-
-
-def _build_model_index(table: dict[str, Any]) -> tuple[dict[str, tuple[str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
-    lower_map: dict[str, tuple[str, dict[str, Any]]] = {}
-    canon_map: dict[str, tuple[str, dict[str, Any]]] = {}
-    for k, v in table.items():
-        if isinstance(v, dict):
-            lower_map[k.lower()] = (k, v)
-            canon_map[_canonical_version_key(k)] = (k, v)
-    return lower_map, canon_map
-
-
-def _match_from_index(
-    model_name: str,
-    lower_map: dict[str, tuple[str, dict[str, Any]]],
-    canon_map: dict[str, tuple[str, dict[str, Any]]],
-) -> tuple[str, dict[str, Any]] | None:
-    if not lower_map or not model_name:
-        return None
-    norm = _normalize_model_key(model_name)
-    canon = _canonical_version_key(model_name)
-    stripped = _strip_effort_suffix(norm)
-    stripped_canon = _strip_effort_suffix(canon)
-
-    for cand in (norm, stripped):
-        if cand in lower_map:
-            return lower_map[cand]
-    for cand in (canon, stripped_canon):
-        if cand in canon_map:
-            return canon_map[cand]
-
-    best_key = ""
-    best_pair = None
-    for k_lower, pair in lower_map.items():
-        if (norm.startswith(k_lower) or stripped.startswith(k_lower)) and len(k_lower) > len(best_key):
-            best_key = k_lower
-            best_pair = pair
-    if best_pair is not None:
-        return best_pair
-    for k_canon, pair in canon_map.items():
-        if (canon.startswith(k_canon) or stripped_canon.startswith(k_canon)) and len(k_canon) > len(best_key):
-            best_key = k_canon
-            best_pair = pair
-    return best_pair
-
-
-def _match_from_map(model_name: str, table: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    if not table or not model_name:
-        return None
-    lower_map, canon_map = _build_model_index(table)
-    return _match_from_index(model_name, lower_map, canon_map)
-
-
-def _extract_tiers(val: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract sorted dynamic pricing tiers from new `tiers` list or legacy `above_200k` dict."""
-    tiers_out: list[dict[str, Any]] = []
-    seen_thresholds: set[int] = set()
-
-    raw_tiers = val.get("tiers")
-    if isinstance(raw_tiers, list):
-        for t in raw_tiers:
-            if not isinstance(t, dict):
-                continue
-            try:
-                th = int(t.get("threshold") or t.get("min_prompt_tokens") or 0)
-                if th <= 0 or th in seen_thresholds:
-                    continue
-                seen_thresholds.add(th)
-                in_val = t.get("input_per_m", t.get("inputPerM", val.get("input_per_m", 1.25)))
-                c_val = t.get("cache_read_per_m", t.get("cacheReadPerM", val.get("cache_read_per_m", 0.0)))
-                out_val = t.get("output_per_m", t.get("outputPerM", val.get("output_per_m", 10.0)))
-                tiers_out.append({
-                    "threshold": th,
-                    "input_per_m": round(max(0.0, float(in_val)), 4),
-                    "cache_read_per_m": round(max(0.0, float(c_val)), 4),
-                    "output_per_m": round(max(0.0, float(out_val)), 4),
-                })
-            except Exception:
-                continue
-
-    legacy = val.get("above_200k")
-    if isinstance(legacy, dict):
-        try:
-            th = int(legacy.get("threshold", 200000))
-            if th > 0 and th not in seen_thresholds:
-                seen_thresholds.add(th)
-                tiers_out.append({
-                    "threshold": th,
-                    "input_per_m": round(max(0.0, float(legacy.get("input_per_m", val.get("input_per_m", 1.25)))), 4),
-                    "cache_read_per_m": round(max(0.0, float(legacy.get("cache_read_per_m", val.get("cache_read_per_m", 0.0)))), 4),
-                    "output_per_m": round(max(0.0, float(legacy.get("output_per_m", val.get("output_per_m", 10.0)))), 4),
-                })
-        except Exception:
-            pass
-
-    tiers_out.sort(key=lambda x: x["threshold"])
-    return tiers_out
-
-
-def resolve_model_pricing(
-    model_name: str,
-    pricing_cfg: dict[str, Any],
-    online_cfg: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve model pricing with priority: local pricing.json -> online cache -> default."""
-    global _RESOLVED_CACHE_SIG
-    with _CACHE_LOCK:
-        use_cached = (
-            pricing_cfg is _PRICING_CACHE.get("data")
-            and (online_cfg is None or online_cfg is _ONLINE_CACHE.get("data"))
-        )
-        if use_cached:
-            p_sig = _PRICING_CACHE.get("sig")
-            o_sig = _ONLINE_CACHE.get("sig") if online_cfg is not None else None
-            pair_sig = (p_sig, o_sig)
-            if _RESOLVED_CACHE_SIG != pair_sig:
-                _RESOLVED_PRICING_CACHE.clear()
-                _RESOLVED_CACHE_SIG = pair_sig
-            cache_key = (p_sig, o_sig, model_name)
-            cached = _RESOLVED_PRICING_CACHE.get(cache_key)
-            if cached is not None:
-                return cached
-            local_idx = _PRICING_CACHE.get("index") or ({}, {})
-            online_idx = (_ONLINE_CACHE.get("index") or ({}, {})) if online_cfg is not None else ({}, {})
-        else:
-            local_idx = None
-            online_idx = None
-            p_sig = None
-            o_sig = None
-
-    if local_idx is not None:
-        hit = _match_from_index(model_name, local_idx[0], local_idx[1])
-    else:
-        hit = _match_from_map(model_name, pricing_cfg.get("models") or {})
-
-    if hit:
-        k, val = hit
-        pname, pofficial = _normalize_saved_provider(val.get("provider_name"), val.get("provider_official"))
-        res = {
-            "input_per_m": float(val.get("input_per_m", 1.25)),
-            "cache_read_per_m": float(val.get("cache_read_per_m", 0.125)),
-            "output_per_m": float(val.get("output_per_m", 10.0)),
-            "context_window": int(val.get("context_window", 1000000)),
-            "tiers": _extract_tiers(val),
-            "provider_name": pname,
-            "provider_official": pofficial,
-            "source": "local",
-            "matchedKey": k,
-        }
-        if use_cached:
-            with _CACHE_LOCK:
-                if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
-                    _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
-        return res
-
-    if online_idx is not None:
-        hit = _match_from_index(model_name, online_idx[0], online_idx[1])
-    else:
-        hit = _match_from_map(model_name, (online_cfg or {}).get("models") or {})
-
-    if hit:
-        k, val = hit
-        pname, pofficial = _normalize_saved_provider(val.get("provider_name"), val.get("provider_official"))
-        res = {
-            "input_per_m": float(val.get("input_per_m", 1.25)),
-            "cache_read_per_m": float(val.get("cache_read_per_m", 0.125)),
-            "output_per_m": float(val.get("output_per_m", 10.0)),
-            "context_window": int(val.get("context_window", 1000000)),
-            "tiers": _extract_tiers(val),
-            "provider_name": pname,
-            "provider_official": pofficial,
-            "source": "online",
-            "matchedKey": k,
-        }
-        if use_cached:
-            with _CACHE_LOCK:
-                if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
-                    _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
-        return res
-
-    default = pricing_cfg.get("default") or {}
-    res = {
-        "input_per_m": float(default.get("input_per_m", 1.25)),
-        "cache_read_per_m": float(default.get("cache_read_per_m", 0.125)),
-        "output_per_m": float(default.get("output_per_m", 10.0)),
-        "context_window": int(default.get("context_window", 1000000)),
-        "tiers": _extract_tiers(default),
-        "provider_name": "",
-        "provider_official": False,
-        "source": "default",
-        "matchedKey": "default",
-    }
-    if use_cached:
-        with _CACHE_LOCK:
-            if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
-                _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
-    return res
-
-
-def resolve_usd_to_cny(pricing_cfg: dict[str, Any], online_cfg: dict[str, Any]) -> tuple[float, str]:
-    """Priority: explicit user custom rate -> synced online rate -> local fallback."""
-    if pricing_cfg.get("usd_to_cny_custom"):
-        try:
-            r = float(pricing_cfg.get("usd_to_cny") or 7.25)
-            if 0.1 <= r <= 1000:
-                return round(r, 4), "custom"
-        except Exception:
-            pass
-    try:
-        online_r = float((online_cfg or {}).get("usdToCny") or 0)
-        if 0.1 <= online_r <= 1000:
-            return round(online_r, 4), "online"
-    except Exception:
-        pass
-    try:
-        fallback_r = float(pricing_cfg.get("usd_to_cny") or 7.25)
-        if 0.1 <= fallback_r <= 1000:
-            return round(fallback_r, 4), "default"
-    except Exception:
-        pass
-    return 7.25, "default"
-
-
-def maybe_trigger_background_sync(online_cfg: dict[str, Any]) -> None:
-    """Silently schedule delayed background sync of online FX/prices once per 24h without contending startup."""
-    global _AUTO_SYNC_STARTED
-    synced_at_ms = int((online_cfg or {}).get("syncedAt") or 0)
-    has_fx = float((online_cfg or {}).get("usdToCny") or 0) > 0
-    if synced_at_ms > 0 and has_fx and (time.time() - synced_at_ms / 1000.0) < AUTO_SYNC_INTERVAL_S:
-        return
-    with _AUTO_SYNC_LOCK:
-        if _AUTO_SYNC_STARTED:
-            return
-        _AUTO_SYNC_STARTED = True
-
-    def _worker() -> None:
-        try:
-            latest = load_online_pricing()
-            s_ms = int((latest or {}).get("syncedAt") or 0)
-            s_fx = float((latest or {}).get("usdToCny") or 0) > 0
-            if s_ms > 0 and s_fx and (time.time() - s_ms / 1000.0) < AUTO_SYNC_INTERVAL_S:
-                return
-            sync_online_pricing()
-        except Exception:
-            pass
-
-    timer = threading.Timer(AUTO_SYNC_DELAY_S, _worker)
-    timer.daemon = True
-    timer.start()
-
-
-def save_model_pricing_override(args: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_json_safe(PRICING_PATH, {})
-    if not isinstance(cfg, dict):
-        cfg = {}
-    if not isinstance(cfg.get("models"), dict):
-        cfg["models"] = {}
-
-    if "usdToCny" in args and args["usdToCny"] is not None:
-        rate = float(args["usdToCny"])
-        if 0.1 <= rate <= 1000:
-            cfg["usd_to_cny"] = round(rate, 4)
-            cfg["usd_to_cny_custom"] = bool(args.get("customRate", True))
-
-    model_key = str(args.get("modelKey") or "").strip()
-    if model_key:
-        existing = cfg["models"].get(model_key) if isinstance(cfg["models"].get(model_key), dict) else {}
-        in_m = max(0.0, float(args.get("inputPerM", existing.get("input_per_m", 1.25))))
-        cache_m = max(0.0, float(args.get("cacheReadPerM", existing.get("cache_read_per_m", 0.125))))
-        out_m = max(0.0, float(args.get("outputPerM", existing.get("output_per_m", 10.0))))
-        ctx_win = int(args.get("contextWindow") or existing.get("context_window") or 1000000)
-        entry: dict[str, Any] = {
-            "input_per_m": round(in_m, 4),
-            "cache_read_per_m": round(cache_m, 4),
-            "output_per_m": round(out_m, 4),
-            "context_window": max(1000, ctx_win),
-        }
-        provider_name = str(args.get("providerName") if args.get("providerName") is not None else existing.get("provider_name") or "").strip()
-        if provider_name:
-            entry["provider_name"] = provider_name
-        if "providerOfficial" in args:
-            entry["provider_official"] = bool(args.get("providerOfficial"))
-        elif "provider_official" in existing:
-            entry["provider_official"] = bool(existing.get("provider_official"))
-        raw_tiers = args.get("tiers")
-        if isinstance(raw_tiers, list):
-            parsed_tiers = _extract_tiers({"tiers": raw_tiers, "input_per_m": in_m, "cache_read_per_m": cache_m, "output_per_m": out_m})
-            if parsed_tiers:
-                entry["tiers"] = parsed_tiers
-        else:
-            existing_tiers = _extract_tiers(existing)
-            if existing_tiers:
-                entry["tiers"] = existing_tiers
-        cfg["models"][model_key] = entry
-
-    save_json_safe(PRICING_PATH, cfg)
-    with _CACHE_LOCK:
-        _PRICING_CACHE["rev"] = int(_PRICING_CACHE.get("rev") or 0) + 1
-        _PRICING_CACHE["sig"] = None
-        _RESOLVED_PRICING_CACHE.clear()
-        _TODAY_CACHE["data"] = None
-    return {"ok": True, "modelKey": model_key, "usdToCny": cfg.get("usd_to_cny", 7.25)}
-
-
-def _fetch_json(url: str, timeout: float = 8.0) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "antigravity-telemetry-panel/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-
-def fetch_usd_to_cny() -> tuple[float | None, str]:
-    try:
-        data = _fetch_json(FX_PRIMARY_URL, timeout=6.0)
-        rate = float((data.get("rates") or {}).get("CNY") or 0)
-        if 0.1 <= rate <= 1000:
-            return round(rate, 4), "open.er-api"
-    except Exception:
-        pass
-    try:
-        data = _fetch_json(FX_FALLBACK_URL, timeout=6.0)
-        rate = float((data.get("rates") or {}).get("CNY") or 0)
-        if 0.1 <= rate <= 1000:
-            return round(rate, 4), "frankfurter"
-    except Exception:
-        pass
-    return None, ""
-
-
-def _parse_openrouter_tiers(pr: dict[str, Any], base_in: float, base_cache: float, base_out: float) -> list[dict[str, Any]]:
-    tiers: list[dict[str, Any]] = []
-    overrides = pr.get("overrides")
-    if not isinstance(overrides, list):
-        return tiers
-    seen: set[int] = set()
-    for ov in overrides:
-        if not isinstance(ov, dict):
-            continue
-        try:
-            th = int(ov.get("min_prompt_tokens") or 0)
-            if th <= 0 or th in seen:
-                continue
-            t_in = round(max(0.0, float(ov["prompt"])) * 1_000_000, 4) if ov.get("prompt") not in (None, "") else base_in
-            t_out = round(max(0.0, float(ov["completion"])) * 1_000_000, 4) if ov.get("completion") not in (None, "") else base_out
-            if ov.get("input_cache_read") not in (None, ""):
-                t_cache = round(max(0.0, float(ov["input_cache_read"])) * 1_000_000, 4)
-            elif base_in > 0 and base_cache > 0:
-                t_cache = round(t_in * (base_cache / base_in), 4)
-            else:
-                t_cache = 0.0
-            seen.add(th)
-            tiers.append({"threshold": th, "input_per_m": t_in, "cache_read_per_m": t_cache, "output_per_m": t_out})
-        except Exception:
-            continue
-    tiers.sort(key=lambda x: x["threshold"])
-    return tiers
-
-
-def _parse_litellm_tiers(val: dict[str, Any], base_in: float, base_cache: float, base_out: float) -> list[dict[str, Any]]:
-    tiers: list[dict[str, Any]] = []
-    seen: set[int] = set()
-
-    tp = val.get("tiered_pricing")
-    if isinstance(tp, list):
-        for item in tp:
-            if not isinstance(item, dict):
-                continue
-            rng = item.get("range")
-            if not isinstance(rng, list) or not rng:
-                continue
-            try:
-                th = int(float(rng[0]))
-                if th <= 0 or th in seen:
-                    continue
-                t_in = round(max(0.0, float(item.get("input_cost_per_token", base_in / 1_000_000.0))) * 1_000_000, 4)
-                t_out = round(max(0.0, float(item.get("output_cost_per_token", base_out / 1_000_000.0))) * 1_000_000, 4)
-                c_raw = item.get("cache_read_input_token_cost")
-                if c_raw is not None:
-                    t_cache = round(max(0.0, float(c_raw)) * 1_000_000, 4)
-                elif base_in > 0 and base_cache > 0:
-                    t_cache = round(t_in * (base_cache / base_in), 4)
-                else:
-                    t_cache = 0.0
-                seen.add(th)
-                tiers.append({"threshold": th, "input_per_m": t_in, "cache_read_per_m": t_cache, "output_per_m": t_out})
-            except Exception:
-                continue
-
-    for fk, fv in val.items():
-        m = _ABOVE_K_INPUT_RE.match(str(fk))
-        if not m or fv is None:
-            continue
-        try:
-            k_num = int(m.group(1))
-            th = k_num * 1000
-            if th <= 0 or th in seen:
-                continue
-            t_in = round(max(0.0, float(fv)) * 1_000_000, 4)
-            out_raw = val.get(f"output_cost_per_token_above_{k_num}k_tokens")
-            t_out = round(max(0.0, float(out_raw)) * 1_000_000, 4) if out_raw is not None else base_out
-            c_raw = val.get(f"cache_read_input_token_cost_above_{k_num}k_tokens")
-            if c_raw is not None:
-                t_cache = round(max(0.0, float(c_raw)) * 1_000_000, 4)
-            elif base_in > 0 and base_cache > 0:
-                t_cache = round(t_in * (base_cache / base_in), 4)
-            else:
-                t_cache = 0.0
-            seen.add(th)
-            tiers.append({"threshold": th, "input_per_m": t_in, "cache_read_per_m": t_cache, "output_per_m": t_out})
-        except Exception:
-            continue
-
-    tiers.sort(key=lambda x: x["threshold"])
-    return tiers
-
-
-_OFFICIAL_LT_PROVIDERS = {
-    "anthropic", "openai", "gemini", "google", "google_ai_studio",
-    "deepseek", "xai", "mistral", "cohere", "groq", "zhipu", "minimax",
-}
-_OFFICIAL_OR_PROVIDERS = {
-    "anthropic", "openai", "google ai studio", "google", "deepseek", "xai", "mistral", "cohere", "minimax",
-}
-
-
-def _is_official_or_endpoint(provider_name: str, tag: str, or_slug: str) -> bool:
-    pn = (provider_name or "").strip().lower()
-    tg = (tag or "").strip().lower()
-    author = (or_slug.split("/", 1)[0] if "/" in or_slug else "").lower()
-    if any(x in tg for x in ("flex", "priority", "batch", "bedrock", "vertex", "azure")):
-        return False
-    if any(x in pn for x in ("bedrock", "vertex", "azure", "cloudflare", "fireworks", "together", "deepinfra")):
-        return False
-    if author and (pn == author or pn.startswith(author) or pn in _OFFICIAL_OR_PROVIDERS):
-        return True
-    return pn in _OFFICIAL_OR_PROVIDERS
-
-
-_PRETTY_PROVIDER_MAP = {
-    "anthropic": "Anthropic",
-    "openai": "OpenAI",
-    "gemini": "Google Gemini",
-    "google": "Google",
-    "google_ai_studio": "Google AI Studio",
-    "google ai studio": "Google AI Studio",
-    "deepseek": "DeepSeek",
-    "xai": "xAI",
-    "mistral": "Mistral",
-    "cohere": "Cohere",
-    "groq": "Groq",
-    "zhipu": "Zhipu",
-    "minimax": "MiniMax",
-    "vertex_ai": "Google Vertex",
-    "vertex_ai-language-models": "Google Vertex",
-    "vertex_ai-anthropic_models": "Google Vertex",
-    "azure_ai": "Azure AI",
-    "bedrock": "Amazon Bedrock",
-}
-
-
-def _clean_provider_name(name: str, tag: str) -> str:
-    raw = (name or tag or "默认").strip()
-    tg = (tag or "").strip().lower()
-    if "google-vertex" in tg or raw.lower().startswith("vertex_ai"):
-        return "Google Vertex"
-    pretty = _PRETTY_PROVIDER_MAP.get(raw.lower())
-    return pretty if pretty else raw
-
-
-def _normalize_saved_provider(name: Any, official: Any) -> tuple[str, bool]:
-    raw = str(name or "").strip()
-    is_off = bool(official)
-    for suffix in ("（官方）", "(官方)"):
-        if raw.endswith(suffix):
-            raw = raw[: -len(suffix)].strip()
-            is_off = True
-    cleaned = _clean_provider_name(raw, "") if raw else ""
-    return cleaned, is_off
-
-
-def _provider_label_cn(name: str, tag: str, is_official: bool) -> str:
-    return _clean_provider_name(name, tag)
-
-
-def _tiers_to_camel(tiers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
-            "threshold": int(t["threshold"]),
-            "inputPerM": float(t["input_per_m"]),
-            "cacheReadPerM": float(t["cache_read_per_m"]),
-            "outputPerM": float(t["output_per_m"]),
-        }
-        for t in tiers
-    ]
-
-
-def _serialize_provider_option(
-    pid: str,
-    label: str,
-    is_official: bool,
-    in_m: float,
-    cache_m: float,
-    out_m: float,
-    ctx_win: int,
-    tiers: list[dict[str, Any]],
-) -> dict[str, Any]:
-    return {
-        "id": pid,
-        "label": label,
-        "isOfficial": is_official,
-        "inputPerM": round(max(0.0, in_m), 4),
-        "cacheReadPerM": round(max(0.0, cache_m), 4),
-        "outputPerM": round(max(0.0, out_m), 4),
-        "contextWindow": max(1000, int(ctx_win)),
-        "tiers": _tiers_to_camel(tiers),
-    }
-
-
-def _collect_model_providers(
-    model_query: str,
-    matched_key: str,
-    matched_val: dict[str, Any],
-    lt_payload: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Gather all available provider options for a model, prioritizing official direct providers."""
-    providers: list[dict[str, Any]] = []
-    seen_sigs: set[tuple[str, float, float, float]] = set()
-    or_slug = str(matched_val.get("or_id") or "")
-
-    if or_slug:
-        try:
-            ep_url = f"{OPENROUTER_MODELS_URL}/{urllib.parse.quote(or_slug, safe='/')}/endpoints"
-            ep_payload = _fetch_json(ep_url, timeout=6.0)
-            for ep in ((ep_payload.get("data") or {}).get("endpoints") or []):
-                if not isinstance(ep, dict):
-                    continue
-                pr = ep.get("pricing") or {}
-                if not isinstance(pr, dict):
-                    continue
-                try:
-                    in_m = round(max(0.0, float(pr.get("prompt") or 0)) * 1_000_000, 4)
-                    out_m = round(max(0.0, float(pr.get("completion") or 0)) * 1_000_000, 4)
-                    c_raw = pr.get("input_cache_read")
-                    cache_m = round(max(0.0, float(c_raw)) * 1_000_000, 4) if c_raw not in (None, "") else 0.0
-                except Exception:
-                    continue
-                pname = str(ep.get("provider_name") or ep.get("name") or "")
-                tag = str(ep.get("tag") or "")
-                is_off = _is_official_or_endpoint(pname, tag, or_slug)
-                tag_tail = tag.split("/")[-1] if "/" in tag else ""
-                is_spec = tag_tail.lower() in ("flex", "priority", "batch")
-                label = _provider_label_cn(pname, tag, is_off) + (f" [{tag_tail}]" if is_spec else "")
-                ctx_w = int(ep.get("context_length") or matched_val.get("context_window") or 1000000)
-                tiers = _parse_openrouter_tiers(pr, in_m, cache_m, out_m)
-                if not tiers and matched_val.get("tiers"):
-                    tiers = list(matched_val.get("tiers") or [])
-                sig = (label, in_m, cache_m, out_m)
-                if sig not in seen_sigs:
-                    seen_sigs.add(sig)
-                    providers.append(_serialize_provider_option(f"or:{tag or pname}", label, is_off, in_m, cache_m, out_m, ctx_w, tiers))
-        except Exception:
-            pass
-
-    if isinstance(lt_payload, dict):
-        q_canon = _strip_effort_suffix(_canonical_version_key(matched_key or model_query))
-        for raw_k, val in lt_payload.items():
-            if not isinstance(val, dict):
-                continue
-            if _REGION_PREFIX_RE.match(str(raw_k)):
-                continue
-            k_canon = _canonical_version_key(str(raw_k))
-            if k_canon != q_canon:
-                continue
-            try:
-                in_raw = val.get("input_cost_per_token")
-                out_raw = val.get("output_cost_per_token")
-                if in_raw is None or out_raw is None:
-                    continue
-                in_m = round(max(0.0, float(in_raw)) * 1_000_000, 4)
-                out_m = round(max(0.0, float(out_raw)) * 1_000_000, 4)
-                c_raw = val.get("cache_read_input_token_cost")
-                cache_m = round(max(0.0, float(c_raw)) * 1_000_000, 4) if c_raw is not None else 0.0
-            except Exception:
-                continue
-            lt_prov = str(val.get("litellm_provider") or "").strip()
-            is_off = lt_prov.lower() in _OFFICIAL_LT_PROVIDERS and not _NON_STANDARD_SUFFIX_RE.search(str(raw_k))
-            label = _clean_provider_name(lt_prov or str(raw_k), "")
-            ctx_w = int(val.get("max_input_tokens") or val.get("max_tokens") or matched_val.get("context_window") or 1000000)
-            tiers = _parse_litellm_tiers(val, in_m, cache_m, out_m)
-            if not tiers and matched_val.get("tiers") and abs(in_m - float(matched_val.get("input_per_m") or 0)) < 1e-6:
-                tiers = list(matched_val.get("tiers") or [])
-            sig = (label, in_m, cache_m, out_m)
-            if sig not in seen_sigs:
-                seen_sigs.add(sig)
-                providers.append(_serialize_provider_option(f"lt:{raw_k}", label, is_off, in_m, cache_m, out_m, ctx_w, tiers))
-
-    if not providers:
-        providers.append(
-            _serialize_provider_option(
-                "cached:default",
-                str(matched_val.get("provider_name") or "在线参考价"),
-                False,
-                float(matched_val.get("input_per_m", 1.25)),
-                float(matched_val.get("cache_read_per_m", 0.0)),
-                float(matched_val.get("output_per_m", 10.0)),
-                int(matched_val.get("context_window", 1000000)),
-                list(matched_val.get("tiers") or []),
-            )
-        )
-
-    def _sort_key(opt: dict[str, Any]) -> tuple[int, int, str]:
-        lbl = str(opt.get("label") or "").lower()
-        is_spec = 1 if any(x in lbl for x in ("[flex]", "[priority]", "[batch]")) else 0
-        return (0 if opt.get("isOfficial") else 1, is_spec, lbl)
-
-    providers.sort(key=_sort_key)
-    return providers
-
-
-def sync_online_pricing(model_query: str = "") -> dict[str, Any]:
-    """Fetch public API pricing + live USD/CNY FX rate, cache to online_prices.json, and resolve providers + dynamic tiers."""
-    models: dict[str, dict[str, Any]] = {}
-    canon_index: dict[str, str] = {}
-    provider = ""
-    errors: list[str] = []
-
-    fx_rate, fx_provider = fetch_usd_to_cny()
-
-    try:
-        payload = _fetch_json(OPENROUTER_MODELS_URL, timeout=8.0)
-        for item in payload.get("data") or []:
-            raw_id = str(item.get("id") or "")
-            if _NON_STANDARD_SUFFIX_RE.search(raw_id) or _REGION_PREFIX_RE.match(raw_id):
-                continue
-            mid = _normalize_model_key(raw_id)
-            pr = item.get("pricing") or {}
-            if not mid or not isinstance(pr, dict):
-                continue
-            try:
-                in_tok = float(pr.get("prompt") or 0)
-                out_tok = float(pr.get("completion") or 0)
-                if in_tok < 0 or out_tok < 0:
-                    continue
-                cache_raw = pr.get("input_cache_read")
-                in_m = round(in_tok * 1_000_000, 4)
-                out_m = round(out_tok * 1_000_000, 4)
-                cache_m = round(max(0.0, float(cache_raw)) * 1_000_000, 4) if cache_raw not in (None, "") else 0.0
-                ctx = int(item.get("context_length") or 1000000)
-                entry: dict[str, Any] = {
-                    "input_per_m": in_m,
-                    "cache_read_per_m": cache_m,
-                    "output_per_m": out_m,
-                    "context_window": max(1000, ctx),
-                    "or_id": raw_id,
-                    "provider_name": "OpenRouter",
-                    "provider_official": False,
-                }
-                tiers = _parse_openrouter_tiers(pr, in_m, cache_m, out_m)
-                if tiers:
-                    entry["tiers"] = tiers
-                models[mid] = entry
-                canon_index.setdefault(_canonical_version_key(mid), mid)
-            except Exception:
-                continue
-        if models:
-            provider = "OpenRouter"
-    except Exception as exc:
-        errors.append(f"OpenRouter: {exc}")
-
-    lt_payload: dict[str, Any] | None = None
-    try:
-        raw_lt = _fetch_json(LITELLM_PRICES_URL, timeout=8.0)
-        if isinstance(raw_lt, dict):
-            lt_payload = raw_lt
-            added_from_litellm = 0
-            lt_items = sorted(
-                raw_lt.items(),
-                key=lambda kv: (
-                    1 if _REGION_PREFIX_RE.match(str(kv[0])) else 0,
-                    1 if _NON_STANDARD_SUFFIX_RE.search(str(kv[0])) else 0,
-                    0 if (isinstance(kv[1], dict) and str(kv[1].get("litellm_provider") or "").lower() in _OFFICIAL_LT_PROVIDERS) else 1,
-                    1 if "/" in str(kv[0]) else 0,
-                ),
-            )
-            for raw_k, val in lt_items:
-                if not isinstance(val, dict):
-                    continue
-                if _REGION_PREFIX_RE.match(str(raw_k)) or _NON_STANDARD_SUFFIX_RE.search(str(raw_k)):
-                    continue
-                in_tok = val.get("input_cost_per_token")
-                out_tok = val.get("output_cost_per_token")
-                if in_tok is None or out_tok is None:
-                    continue
-                mid = _normalize_model_key(str(raw_k))
-                if not mid:
-                    continue
-                try:
-                    in_m = round(max(0.0, float(in_tok)) * 1_000_000, 4)
-                    out_m = round(max(0.0, float(out_tok)) * 1_000_000, 4)
-                    c_raw = val.get("cache_read_input_token_cost")
-                    cache_m = round(max(0.0, float(c_raw)) * 1_000_000, 4) if c_raw is not None else 0.0
-                    ctx = int(val.get("max_input_tokens") or val.get("max_tokens") or 1000000)
-                    lt_prov = str(val.get("litellm_provider") or "").strip()
-                    is_official_lt = lt_prov.lower() in _OFFICIAL_LT_PROVIDERS
-                    tiers = _parse_litellm_tiers(val, in_m, cache_m, out_m)
-
-                    canon = _canonical_version_key(mid)
-                    target_mid = mid if mid in models else canon_index.get(canon)
-                    if target_mid and target_mid in models:
-                        existing_m = models[target_mid]
-                        if tiers and not existing_m.get("tiers"):
-                            existing_m["tiers"] = tiers
-                        if is_official_lt:
-                            existing_m["input_per_m"] = in_m
-                            existing_m["output_per_m"] = out_m
-                            if c_raw is not None:
-                                existing_m["cache_read_per_m"] = cache_m
-                            existing_m["provider_name"] = _clean_provider_name(lt_prov, "")
-                            existing_m["provider_official"] = True
-                    elif canon not in canon_index:
-                        entry = {
-                            "input_per_m": in_m,
-                            "cache_read_per_m": cache_m,
-                            "output_per_m": out_m,
-                            "context_window": max(1000, ctx),
-                            "provider_name": _clean_provider_name(lt_prov, "") if lt_prov else "LiteLLM",
-                            "provider_official": bool(is_official_lt),
-                        }
-                        if tiers:
-                            entry["tiers"] = tiers
-                        models[mid] = entry
-                        canon_index[canon] = mid
-                        added_from_litellm += 1
-                except Exception:
-                    continue
-            if not provider and models:
-                provider = "LiteLLM"
-            elif provider and added_from_litellm > 0:
-                provider = f"{provider}+LiteLLM"
-    except Exception as exc:
-        if not models:
-            errors.append(f"LiteLLM: {exc}")
-
-    if not models and fx_rate is None:
-        return {"ok": False, "error": "; ".join(errors) or "无法拉取在线价格与汇率"}
-
-    with _SYNC_EXEC_LOCK:
-        existing_online = load_online_pricing()
-        final_models = models if models else (existing_online.get("models") or {})
-        final_fx = fx_rate if fx_rate is not None else existing_online.get("usdToCny")
-        final_fx_provider = fx_provider or existing_online.get("fxProvider") or ""
-        final_provider = provider or existing_online.get("provider") or ""
-        synced_at = int(time.time() * 1000)
-
-        save_json_safe(
-            ONLINE_PRICING_PATH,
-            {
-                "provider": final_provider,
-                "syncedAt": synced_at,
-                "count": len(final_models),
-                "usdToCny": final_fx,
-                "fxProvider": final_fx_provider,
-                "models": final_models,
-            },
-        )
-        with _CACHE_LOCK:
-            _ONLINE_CACHE["rev"] = int(_ONLINE_CACHE.get("rev") or 0) + 1
-            _ONLINE_CACHE["sig"] = None
-            _RESOLVED_PRICING_CACHE.clear()
-            _TODAY_CACHE["data"] = None
-
-    matched_model = None
-    if model_query and final_models:
-        hit = _match_from_map(model_query, final_models)
-        if hit:
-            mk, mv = hit
-            providers_list = _collect_model_providers(model_query, mk, mv, lt_payload)
-            default_prov = providers_list[0]
-            matched_model = {
-                "matchedKey": mk,
-                "providerName": default_prov["label"],
-                "providerOfficial": bool(default_prov.get("isOfficial")),
-                "inputPerM": default_prov["inputPerM"],
-                "cacheReadPerM": default_prov["cacheReadPerM"],
-                "outputPerM": default_prov["outputPerM"],
-                "contextWindow": default_prov["contextWindow"],
-                "tiers": default_prov["tiers"],
-                "providers": providers_list,
-            }
-
-    return {
-        "ok": True,
-        "provider": final_provider,
-        "count": len(final_models),
-        "usdToCny": final_fx,
-        "fxProvider": final_fx_provider,
-        "matchedModel": matched_model,
-        "queriedModel": model_query,
-        "syncedAt": synced_at,
-    }
-
-
-def calc_cost_usd(
-    input_tok: int,
-    cache_tok: int,
-    output_tok: int,
-    pricing: dict[str, Any],
-) -> tuple[float, int]:
-    """Calculate step cost in USD using synced/configured dynamic tiers. Returns (usd, matched_threshold)."""
-    tiers = pricing.get("tiers") or _extract_tiers(pricing)
-    prompt_tok = input_tok + cache_tok
-    matched_tier: dict[str, Any] | None = None
-    for t in tiers:
-        if prompt_tok > int(t.get("threshold") or 0):
-            matched_tier = t
-
-    if matched_tier is not None:
-        in_p = float(matched_tier.get("input_per_m", pricing.get("input_per_m", 1.25)))
-        cache_p = float(matched_tier.get("cache_read_per_m", pricing.get("cache_read_per_m", 0.0)))
-        out_p = float(matched_tier.get("output_per_m", pricing.get("output_per_m", 10.0)))
-        return (input_tok * in_p + cache_tok * cache_p + output_tok * out_p) / 1_000_000.0, int(matched_tier["threshold"])
-
-    in_p = float(pricing.get("input_per_m", 1.25))
-    cache_p = float(pricing.get("cache_read_per_m", 0.125))
-    out_p = float(pricing.get("output_per_m", 10.0))
-    return (input_tok * in_p + cache_tok * cache_p + output_tok * out_p) / 1_000_000.0, 0
-
-
 def extract_title(entries: list[dict[str, Any]], conv_id: str) -> str:
     for item in entries:
         if item.get("type") == "USER_INPUT" and item.get("source") == "USER_EXPLICIT":
@@ -1184,8 +256,6 @@ def _scan_brain_transcripts() -> list[tuple[str, Path, float, int, int]]:
 
 
 def collect_today_totals(
-    pricing_cfg: dict[str, Any],
-    online_cfg: dict[str, Any],
     usd_to_cny: float,
     *,
     scanned_convs: list[tuple[str, Path, float, int, int]] | None = None,
@@ -1196,12 +266,7 @@ def collect_today_totals(
     now = time.time()
     local_now = dt.datetime.now().astimezone()
     day_key = local_now.strftime("%Y-%m-%d")
-    use_bundle_cache = (
-        pricing_cfg is _PRICING_CACHE.get("data")
-        and online_cfg is _ONLINE_CACHE.get("data")
-    )
-    p_sig = _PRICING_CACHE.get("sig") if use_bundle_cache else None
-    o_sig = _ONLINE_CACHE.get("sig") if use_bundle_cache else None
+    p_sig, o_sig = PRICING_CATALOG.signatures()
     today_sig = (day_key, p_sig, o_sig, round(float(usd_to_cny), 6))
 
     cached = _TODAY_CACHE.get("data")
@@ -1227,21 +292,20 @@ def collect_today_totals(
             continue
 
         tx_key = str(tx)
-        if use_bundle_cache:
-            fc = _TODAY_FILE_CACHE.get(tx_key)
-            if (
-                fc is not None
-                and fc[0] == day_key
-                and fc[1] == mtime_ns
-                and fc[2] == size
-                and fc[3] == p_sig
-                and fc[4] == o_sig
-            ):
-                today_cost_usd += fc[5]
-                today_tokens += fc[6]
-                if fc[7]:
-                    today_convs += 1
-                continue
+        fc = _TODAY_FILE_CACHE.get(tx_key)
+        if (
+            fc is not None
+            and fc[0] == day_key
+            and fc[1] == mtime_ns
+            and fc[2] == size
+            and fc[3] == p_sig
+            and fc[4] == o_sig
+        ):
+            today_cost_usd += fc[5]
+            today_tokens += fc[6]
+            if fc[7]:
+                today_convs += 1
+            continue
 
         if preloaded_path is not None and preloaded_entries is not None and tx == preloaded_path:
             tx_entries = preloaded_entries
@@ -1269,16 +333,15 @@ def collect_today_totals(
                 continue
             conv_had_today = True
             p_model = str(item.get("model") or last_known_model or "unknown")
-            p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
+            p_pricing = PRICING_CATALOG.resolve(p_model)
             step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
             conv_cost_usd += step_usd
             conv_tokens += p_in + p_cache + p_out
 
-        if use_bundle_cache:
-            _TODAY_FILE_CACHE[tx_key] = (
-                day_key, mtime_ns, size, p_sig, o_sig,
-                conv_cost_usd, conv_tokens, conv_had_today,
-            )
+        _TODAY_FILE_CACHE[tx_key] = (
+            day_key, mtime_ns, size, p_sig, o_sig,
+            conv_cost_usd, conv_tokens, conv_had_today,
+        )
 
         today_cost_usd += conv_cost_usd
         today_tokens += conv_tokens
@@ -1290,10 +353,9 @@ def collect_today_totals(
         "todayTokens": today_tokens,
         "todayConversations": today_convs,
     }
-    if use_bundle_cache:
-        _TODAY_CACHE["ts"] = now
-        _TODAY_CACHE["sig"] = today_sig
-        _TODAY_CACHE["data"] = result
+    _TODAY_CACHE["ts"] = now
+    _TODAY_CACHE["sig"] = today_sig
+    _TODAY_CACHE["data"] = result
     return result
 
 
@@ -1339,10 +401,8 @@ def collect_snapshot(
     full_steps: bool = False,
     steps_limit: int | None = None,
 ) -> dict[str, Any]:
-    pricing_cfg, _, _ = _load_pricing_bundle()
-    online_cfg, _, _ = _load_online_bundle()
-    maybe_trigger_background_sync(online_cfg)
-    usd_to_cny, rate_source = resolve_usd_to_cny(pricing_cfg, online_cfg)
+    PRICING_CATALOG.maybe_trigger_background_sync()
+    usd_to_cny, rate_source = PRICING_CATALOG.resolve_usd_to_cny()
     scanned = _scan_brain_transcripts()
     db_map = read_conv_db_map()
     now_ts = time.time()
@@ -1403,16 +463,10 @@ def collect_snapshot(
         if candidate.is_file():
             target_path = candidate
 
-    online_meta = {
-        "provider": online_cfg.get("provider") or "",
-        "count": int(online_cfg.get("count") or 0),
-        "syncedAt": int(online_cfg.get("syncedAt") or 0),
-        "usdToCny": online_cfg.get("usdToCny"),
-        "fxProvider": online_cfg.get("fxProvider") or "",
-    }
+    online_meta = PRICING_CATALOG.online_meta()
 
     if target_path is None:
-        today_totals = collect_today_totals(pricing_cfg, online_cfg, usd_to_cny, scanned_convs=scanned)
+        today_totals = collect_today_totals(usd_to_cny, scanned_convs=scanned)
         return {
             "empty": True,
             "conversations": conv_list,
@@ -1426,8 +480,6 @@ def collect_snapshot(
 
     entries = read_transcript(target_path)
     today_totals = collect_today_totals(
-        pricing_cfg,
-        online_cfg,
         usd_to_cny,
         scanned_convs=scanned,
         preloaded_path=target_path,
@@ -1475,7 +527,7 @@ def collect_snapshot(
         if p.get("model"):
             last_known_model = str(p.get("model"))
         p_model = str(p.get("model") or last_known_model or "unknown")
-        p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
+        p_pricing = PRICING_CATALOG.resolve(p_model)
         c_usd, used_tier = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
 
         total_in += p_in
@@ -1547,27 +599,19 @@ def collect_snapshot(
     latest_model = "unknown"
     ctx_used_tok = 0
     latest_prompt_tok = 0
-    ctx_window = int(resolve_model_pricing("", pricing_cfg, online_cfg).get("context_window") or 1_000_000)
-    active_pricing = resolve_model_pricing("", pricing_cfg, online_cfg)
+    ctx_window = int(PRICING_CATALOG.resolve("").get("context_window") or 1_000_000)
     if planner_steps:
         last_p = planner_steps[-1][1]
         latest_model = str(last_p.get("model") or "unknown")
-        active_pricing = resolve_model_pricing(latest_model, pricing_cfg, online_cfg)
-        live_ctx_win = last_p.get("context_window") or last_p.get("max_context_tokens")
-        ctx_window = int(live_ctx_win or active_pricing.get("context_window") or 1_000_000)
         latest_prompt_tok = int(last_p.get("input_tokens") or 0) + int(last_p.get("cache_read_tokens") or 0)
         ctx_used_tok = latest_prompt_tok + int(last_p.get("output_tokens") or 0)
-
-    tiers_list = active_pricing.get("tiers") or []
-    active_tier_cfg: dict[str, Any] | None = None
-    for tc in tiers_list:
-        if latest_prompt_tok > int(tc.get("threshold") or 0):
-            active_tier_cfg = tc
-    tier_threshold = int(active_tier_cfg["threshold"]) if active_tier_cfg is not None else 0
-    tier_active = active_tier_cfg is not None
-    eff_in = float(active_tier_cfg["input_per_m"]) if active_tier_cfg is not None else active_pricing["input_per_m"]
-    eff_cache = float(active_tier_cfg["cache_read_per_m"]) if active_tier_cfg is not None else active_pricing["cache_read_per_m"]
-    eff_out = float(active_tier_cfg["output_per_m"]) if active_tier_cfg is not None else active_pricing["output_per_m"]
+        active_pricing, active_pricing_payload = PRICING_CATALOG.build_active_pricing_payload(
+            latest_model, latest_prompt_tok
+        )
+        live_ctx_win = last_p.get("context_window") or last_p.get("max_context_tokens")
+        ctx_window = int(live_ctx_win or active_pricing.get("context_window") or 1_000_000)
+    else:
+        active_pricing, active_pricing_payload = PRICING_CATALOG.build_active_pricing_payload("", 0)
     ctx_pct = min(ctx_used_tok / ctx_window * 100.0, 100.0) if ctx_window > 0 else 0.0
 
     db_meta = db_map.get(target_id) or {}
@@ -1625,24 +669,7 @@ def collect_snapshot(
         "sessionCostCny": round(total_cost_usd * usd_to_cny, 4),
         "usdToCny": usd_to_cny,
         "rateSource": rate_source,
-        "activePricing": {
-            "inputPerM": eff_in,
-            "cacheReadPerM": eff_cache,
-            "outputPerM": eff_out,
-            "baseInputPerM": active_pricing["input_per_m"],
-            "baseCacheReadPerM": active_pricing["cache_read_per_m"],
-            "baseOutputPerM": active_pricing["output_per_m"],
-            "hasTier": bool(tiers_list),
-            "tierActive": tier_active,
-            "tierThreshold": tier_threshold,
-            "tiers": _tiers_to_camel(tiers_list),
-            "providerName": active_pricing.get("provider_name") or "",
-            "providerOfficial": bool(active_pricing.get("provider_official")),
-            "contextWindow": active_pricing["context_window"],
-            "source": active_pricing["source"],
-            "matchedKey": active_pricing["matchedKey"],
-            "suggestedKey": _strip_effort_suffix(_normalize_model_key(latest_model)) or latest_model,
-        },
+        "activePricing": active_pricing_payload,
         "onlinePricingMeta": online_meta,
         **today_totals,
         "refreshIntervalMs": get_refresh_interval_ms(),
@@ -1906,7 +933,7 @@ def handle_request(msg: dict[str, Any]) -> None:
             })
             return
         if name == "save_model_pricing":
-            res_obj = save_model_pricing_override(args)
+            res_obj = PRICING_CATALOG.save_override(args)
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1917,7 +944,7 @@ def handle_request(msg: dict[str, Any]) -> None:
             })
             return
         if name == "sync_online_pricing":
-            res_obj = sync_online_pricing(str(args.get("modelKey") or ""))
+            res_obj = PRICING_CATALOG.sync_online(str(args.get("modelKey") or ""))
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,

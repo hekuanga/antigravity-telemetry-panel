@@ -18,6 +18,15 @@ _TRANSCRIPT_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
 _MAX_TRANSCRIPT_CACHE = 8
 
 
+def file_sig(path: Path | str, rev: int = 0) -> tuple[int, int, int]:
+    """Return `(mtime_ns, size, rev)` signature for cache invalidation."""
+    try:
+        st = Path(path).stat()
+        return (int(st.st_mtime_ns), int(st.st_size), rev)
+    except Exception:
+        return (0, 0, rev)
+
+
 def load_json_safe(path: Path | str, default: Any) -> Any:
     """Read and decode a JSON file, returning `default` on missing or invalid input."""
     try:
