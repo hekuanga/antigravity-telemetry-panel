@@ -202,7 +202,7 @@ def handle_request(msg: dict[str, Any]) -> None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "telemetry-panel", "version": "1.0.0"},
+                "serverInfo": {"name": "telemetry-panel", "version": "2.0.0"},
             },
         })
         return
