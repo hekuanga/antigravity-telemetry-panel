@@ -201,10 +201,13 @@ const FALLBACK_TARGET_H = 740;
 const LITE_STEPS_LIMIT = 20;
 
 let selectedConvId = '';
+let userChoseConvMode = false;
+let autoLockedConv = false;
 let autoRefresh = true;
 let refreshIntervalMs = 3000;
 let intervalSynced = false;
 let pollTimer: number | null = null;
+let lastFocusRefreshAt = 0;
 let liveTimer: number | null = null;
 let liveAnchorElapsedS = 0;
 let liveAnchorPerfMs = 0;
@@ -650,9 +653,12 @@ function renderTipHtml(key: string, snap: Snapshot): string {
   }
 
   if (key === 'conv') {
+    const modeLabel = selectedConvId
+      ? (autoLockedConv ? '侧栏默认锁定当前会话' : '固定查看选中会话')
+      : '自动跟随最近交互会话';
     return `
       <div class="tip-title">当前统计会话</div>
-      <div class="tip-row"><span>模式</span><span>${selectedConvId ? '固定查看选中会话' : '自动跟随最新活跃会话'}</span></div>
+      <div class="tip-row"><span>模式</span><span>${modeLabel}</span></div>
       <div class="tip-row"><span>会话标题</span><span>${esc(snap.title || '未知')}</span></div>
       <div class="tip-row"><span>会话 ID</span><span class="mono">${esc((snap.conversationId || '').slice(0, 12) || '--')}</span></div>
     `;
@@ -1269,7 +1275,7 @@ function syncToolbar(snap: Snapshot | null): void {
   const select = document.getElementById('convSelect') as HTMLSelectElement | null;
   if (select && snap && document.activeElement !== select) {
     const convs = snap.conversations || [];
-    const autoLabel = snap.title ? `自动跟随：${snap.title}` : '自动跟随最新活跃会话';
+    const autoLabel = !selectedConvId && snap.title ? `自动跟随：${snap.title}` : '自动跟随最近交互会话';
     const sig = `${autoLabel}|${selectedConvId}|${convs.map((c) => `${c.id}:${c.title}`).join('|')}`;
     if (sig !== lastConvSig) {
       lastConvSig = sig;
@@ -1690,8 +1696,23 @@ function renderLiveModules(snap: Snapshot): string {
   return parts.join('');
 }
 
+function isSessionBoundSurface(): boolean {
+  const caps = app.getHostCapabilities();
+  return Boolean(caps && ('message' in caps || 'updateModelContext' in caps));
+}
+
+function maybeAutoLockConversation(snap: Snapshot | null): void {
+  if (!snap || snap.empty || !snap.conversationId) return;
+  if (userChoseConvMode || selectedConvId) return;
+  if (!isSessionBoundSurface()) return;
+  selectedConvId = snap.conversationId;
+  autoLockedConv = true;
+  lastConvSig = '';
+}
+
 function render(snap: Snapshot | null): void {
   latestSnap = snap;
+  maybeAutoLockConversation(snap);
   if (snap && typeof snap.refreshIntervalMs === 'number' && !intervalSynced) {
     intervalSynced = true;
     const clamped = Math.max(MIN_INTERVAL_S * 1000, Math.min(MAX_INTERVAL_S * 1000, snap.refreshIntervalMs));
@@ -1785,6 +1806,8 @@ function bindControls(): void {
   if (select) {
     select.onchange = () => {
       selectedConvId = select.value;
+      userChoseConvMode = true;
+      autoLockedConv = false;
       lastConvSig = '';
       recordsPage = 1;
       void fetchSnapshot();
@@ -2175,12 +2198,32 @@ function setupPolling(): void {
   }
 }
 
+app.ontoolinput = (input) => {
+  const cid = typeof input.arguments?.conversationId === 'string' ? input.arguments.conversationId.trim() : '';
+  if (cid) {
+    selectedConvId = cid;
+    userChoseConvMode = true;
+    autoLockedConv = false;
+    lastConvSig = '';
+    recordsPage = 1;
+  }
+};
+
 app.ontoolresult = (result) => {
   if (result && result.structuredContent) {
     lastReqWasFull = false;
     render(result.structuredContent as Snapshot);
   }
 };
+
+function refreshOnActivate(): void {
+  if (!autoRefresh || !latestSnap) return;
+  if (document.visibilityState === 'hidden') return;
+  const now = Date.now();
+  if (now - lastFocusRefreshAt < 400) return;
+  lastFocusRefreshAt = now;
+  void fetchSnapshot();
+}
 
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
@@ -2196,6 +2239,8 @@ async function init(): Promise<void> {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   applyHostDims(ctx);
   setupPolling();
+  window.addEventListener('focus', refreshOnActivate);
+  document.addEventListener('visibilitychange', refreshOnActivate);
   window.setTimeout(() => {
     if (!latestSnap) void fetchSnapshot();
   }, 600);

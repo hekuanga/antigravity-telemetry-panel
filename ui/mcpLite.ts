@@ -40,11 +40,17 @@ interface PendingReq {
   timer: number | null;
 }
 
+export interface ToolInputNotification {
+  arguments?: Record<string, unknown>;
+}
+
 export class App {
+  ontoolinput?: (input: ToolInputNotification) => void;
   ontoolresult?: (result: ToolCallResult) => void;
   onhostcontextchanged?: (ctx: Partial<HostContext>) => void;
 
   private hostContext: HostContext | undefined;
+  private hostCapabilities: Record<string, unknown> | undefined;
   private nextId = 1;
   private pending = new Map<number | string, PendingReq>();
   private stopResize: (() => void) | null = null;
@@ -58,6 +64,10 @@ export class App {
 
   getHostContext(): HostContext | undefined {
     return this.hostContext;
+  }
+
+  getHostCapabilities(): Record<string, unknown> | undefined {
+    return this.hostCapabilities;
   }
 
   private post(payload: unknown): void {
@@ -101,7 +111,9 @@ export class App {
       return;
     }
 
-    if (method === 'ui/notifications/tool-result') {
+    if (method === 'ui/notifications/tool-input') {
+      this.ontoolinput?.(params as ToolInputNotification);
+    } else if (method === 'ui/notifications/tool-result') {
       this.ontoolresult?.(params as ToolCallResult);
     } else if (method === 'ui/notifications/host-context-changed') {
       this.hostContext = { ...(this.hostContext || {}), ...(params as HostContext) };
@@ -166,7 +178,10 @@ export class App {
       this.listening = true;
       window.addEventListener('message', this.handleMessage);
     }
-    const res = await this.request<{ hostContext?: HostContext }>(
+    const res = await this.request<{
+      hostContext?: HostContext;
+      hostCapabilities?: Record<string, unknown>;
+    }>(
       'ui/initialize',
       {
         appCapabilities: this.appCapabilities,
@@ -176,6 +191,7 @@ export class App {
       0,
     );
     this.hostContext = res?.hostContext;
+    this.hostCapabilities = res?.hostCapabilities;
     this.post({ jsonrpc: '2.0', method: 'ui/notifications/initialized' });
     if (this.options.autoResize !== false && !this.stopResize) {
       this.stopResize = this.setupSizeChangedNotifications();
