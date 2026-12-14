@@ -18,6 +18,17 @@ from typing import Any
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from telemetry.timing import (  # noqa: E402
+    compute_turn_metrics,
+    get_cached_transcript,
+    load_json_safe,
+    parse_iso_ts,
+    read_transcript,
+    save_json_safe,
+)
 HTML_PATH = Path(os.environ.get("TELEMETRY_PANEL_HTML") or (PLUGIN_ROOT / "panel.html"))
 PRICING_PATH = PLUGIN_ROOT / "pricing.json"
 ONLINE_PRICING_PATH = PLUGIN_ROOT / "online_prices.json"
@@ -43,8 +54,6 @@ DEFAULT_LITE_STEPS = 20
 
 _TODAY_CACHE: dict[str, Any] = {"ts": 0.0, "sig": None, "data": None}
 _TODAY_FILE_CACHE: dict[str, tuple[str, int, int, Any, Any, float, int, bool]] = {}
-_TRANSCRIPT_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
-_MAX_TRANSCRIPT_CACHE = 8
 
 _ONLINE_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
 _PRICING_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
@@ -56,30 +65,6 @@ _AUTO_SYNC_LOCK = threading.Lock()
 _SYNC_EXEC_LOCK = threading.Lock()
 _CACHE_LOCK = threading.RLock()
 _AUTO_SYNC_STARTED = False
-
-
-def load_json_safe(path: Path, default: Any) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
-
-
-def save_json_safe(path: Path, data: Any) -> None:
-    tmp_path: Path | None = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
-        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-
 
 ALL_MODULE_IDS = ("hero", "context", "session", "today", "records")
 
@@ -260,22 +245,6 @@ def set_refresh_interval_ms(ms: int) -> int:
     cfg["refreshIntervalMs"] = clamped
     _save_settings_cached(cfg)
     return clamped
-
-
-_ISO_SUBSEC_RE = re.compile(r"(\.\d{6})\d+")
-
-
-def parse_iso_ts(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        s = value.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        s = _ISO_SUBSEC_RE.sub(r"\1", s)
-        return dt.datetime.fromisoformat(s).timestamp()
-    except Exception:
-        return None
 
 
 def _load_pricing_bundle() -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
@@ -1193,44 +1162,6 @@ def extract_title(entries: list[dict[str, Any]], conv_id: str) -> str:
     return conv_id[:8]
 
 
-def read_transcript(path: Path, *, cache: bool = True) -> list[dict[str, Any]]:
-    try:
-        st = path.stat()
-    except Exception:
-        return []
-    key = str(path)
-    mtime_ns = int(st.st_mtime_ns)
-    size = int(st.st_size)
-    if cache:
-        cached = _TRANSCRIPT_CACHE.get(key)
-        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-            return cached[2]
-
-    out: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fp:
-            loads = json.loads
-            for line in fp:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(loads(line))
-                except Exception:
-                    continue
-    except Exception:
-        return []
-
-    if cache:
-        if key in _TRANSCRIPT_CACHE:
-            _TRANSCRIPT_CACHE.pop(key, None)
-        elif len(_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
-            oldest = next(iter(_TRANSCRIPT_CACHE))
-            _TRANSCRIPT_CACHE.pop(oldest, None)
-        _TRANSCRIPT_CACHE[key] = (mtime_ns, size, out)
-    return out
-
-
 def _scan_brain_transcripts() -> list[tuple[str, Path, float, int, int]]:
     if not BRAIN_DIR.is_dir():
         return []
@@ -1443,9 +1374,9 @@ def collect_snapshot(
         db_title = (db_map.get(cid) or {}).get("title") or ""
         title = db_title or cid[:8]
         if not db_title:
-            cached_tx = _TRANSCRIPT_CACHE.get(str(tx_path))
-            if cached_tx is not None and cached_tx[0] == mtime_ns and cached_tx[1] == size:
-                title = extract_title(cached_tx[2][:5], cid)
+            cached_tx = get_cached_transcript(tx_path, mtime_ns, size)
+            if cached_tx is not None:
+                title = extract_title(cached_tx[:5], cid)
             else:
                 try:
                     with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
@@ -1639,138 +1570,21 @@ def collect_snapshot(
     eff_out = float(active_tier_cfg["output_per_m"]) if active_tier_cfg is not None else active_pricing["output_per_m"]
     ctx_pct = min(ctx_used_tok / ctx_window * 100.0, 100.0) if ctx_window > 0 else 0.0
 
-    # Latency & token speed from hook state + live DB timestamp (anchored to latest USER_EXPLICIT step)
     db_meta = db_map.get(target_id) or {}
-    last_user_step_idx = (
-        entries[last_turn_entry_idx].get("step_index") if last_turn_entry_idx >= 0 else None
+    timing = compute_turn_metrics(
+        entries,
+        last_turn_entry_idx,
+        planner_steps,
+        state,
+        db_meta,
+        target_path=target_path,
     )
-    u_ts = parse_iso_ts(entries[last_turn_entry_idx].get("created_at")) if last_turn_entry_idx >= 0 else None
-    db_user_ts = parse_iso_ts(db_meta.get("last_user_input_time"))
-    db_user_idx = db_meta.get("last_user_input_step_index")
-    if (
-        db_user_ts
-        and last_user_step_idx is not None
-        and db_user_idx == last_user_step_idx
-    ):
-        u_ts = db_user_ts
-    state_matches_turn = (
-        last_user_step_idx is not None and state.get("last_user_step_idx") == last_user_step_idx
-    )
-
-    turn_start_ts = float(state.get("turn_start_ts") or 0.0) if state_matches_turn else 0.0
-    if u_ts and (turn_start_ts <= 0 or abs(turn_start_ts - u_ts) > 2.0):
-        # Prefer the authoritative USER_INPUT timestamp when hook state was missing or shifted
-        turn_start_ts = u_ts
-    turn_end_ts = float(state.get("turn_end_ts") or 0.0) if state_matches_turn else 0.0
-    turn_model_s = float(state.get("turn_model_s") or 0.0) if state_matches_turn else 0.0
-    last_hook_ts = float(state.get("last_hook_ts") or 0.0) if state_matches_turn else 0.0
-    now = time.time()
-    hook_in_flight = bool(
-        state_matches_turn
-        and state.get("in_flight")
-        and last_hook_ts > 0
-        and (now - last_hook_ts) < 600
-    )
-
-    try:
-        file_age_s = now - target_path.stat().st_mtime
-    except Exception:
-        file_age_s = 9999.0
-
-    # Unified turn-completion state machine covering:
-    # 1) Normal PLANNER_RESPONSE completion (no tool_calls & DONE)
-    # 2) Built-in system commands without PLANNER_RESPONSE (e.g. /compact -> CHECKPOINT DONE)
-    # 3) User cancellation (CANCELED on last turn step or last planner step)
-    # 4) Terminal errors (ERROR_MESSAGE or ERROR/INVALID without active retry)
-    # 5) Local/no-op commands or stalled turns (strict idle grace instead of ticking for 5 min)
-    turn_entries = entries[last_turn_entry_idx + 1:] if last_turn_entry_idx >= 0 else entries
-    last_turn_step = turn_entries[-1] if turn_entries else None
-    last_planner_idx = planner_steps[-1][0] if planner_steps else -1
-    last_planner_item = planner_steps[-1][1] if planner_steps else None
-    last_planner_in_turn = (
-        last_planner_item if (last_planner_item is not None and last_planner_idx > last_turn_entry_idx) else None
-    )
-
-    db_status = str(db_meta.get("status") or "")
-    has_live_run_status = db_status in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_IDLE")
-
-    turn_finished = False
-    if has_live_run_status:
-        turn_finished = db_status == "CASCADE_RUN_STATUS_IDLE"
-    else:
-        wakeup_pending = (
-            last_turn_step is not None
-            and last_turn_step.get("type") == "SYSTEM_MESSAGE"
-            and file_age_s < 30
-        )
-        if not hook_in_flight and not wakeup_pending:
-            if last_planner_in_turn is not None:
-                lp_status = str(last_planner_in_turn.get("status") or "")
-                if not last_planner_in_turn.get("tool_calls") and lp_status == "DONE":
-                    turn_finished = True
-                elif lp_status == "CANCELED":
-                    turn_finished = True
-
-            if not turn_finished and last_turn_step is not None:
-                lt_type = str(last_turn_step.get("type") or "")
-                lt_status = str(last_turn_step.get("status") or "")
-                if lt_type == "CHECKPOINT" and lt_status == "DONE":
-                    turn_finished = True
-                elif lt_status == "CANCELED":
-                    turn_finished = True
-                elif (lt_type == "ERROR_MESSAGE" or lt_status in ("ERROR", "INVALID")) and file_age_s >= 10:
-                    turn_finished = True
-
-    is_running = False
-    turn_latency_s = 0.0
-
-    if turn_finished:
-        # Never use time.time() once the turn is finished so latency freezes cleanly.
-        end_step = last_turn_step or last_planner_in_turn
-        step_end_ts = parse_iso_ts(end_step.get("created_at")) if end_step is not None else None
-        if turn_start_ts > 0 and turn_end_ts >= turn_start_ts:
-            turn_latency_s = turn_end_ts - turn_start_ts
-        elif turn_start_ts > 0 and step_end_ts and step_end_ts >= turn_start_ts:
-            turn_latency_s = max(step_end_ts - turn_start_ts, turn_model_s)
-        else:
-            turn_latency_s = turn_model_s
-    else:
-        ref_start = turn_start_ts
-        active_now = False
-        if ref_start > 0:
-            if has_live_run_status:
-                active_now = db_status == "CASCADE_RUN_STATUS_RUNNING"
-            elif hook_in_flight:
-                active_now = True
-            elif not turn_entries:
-                # USER_INPUT with no subsequent step yet: short grace for local/slash commands
-                active_now = file_age_s < 15
-            else:
-                lt_type = str(last_turn_step.get("type") or "") if last_turn_step else ""
-                lt_status = str(last_turn_step.get("status") or "") if last_turn_step else ""
-                waiting_on_tool = (
-                    (lt_type == "PLANNER_RESPONSE" and bool(last_turn_step.get("tool_calls")))
-                    or (lt_type == "GENERIC" and lt_status == "RUNNING")
-                )
-                active_now = file_age_s < (300 if waiting_on_tool else 30)
-
-        if active_now:
-            is_running = True
-            turn_latency_s = max(now - ref_start, 0.0)
-        elif ref_start > 0 and turn_end_ts >= ref_start:
-            turn_latency_s = turn_end_ts - ref_start
-        elif ref_start > 0 and last_turn_step is not None:
-            step_end_ts = parse_iso_ts(last_turn_step.get("created_at"))
-            turn_latency_s = max((step_end_ts - ref_start) if (step_end_ts and step_end_ts >= ref_start) else 0.0, turn_model_s)
-        else:
-            turn_latency_s = turn_model_s
-
-    turn_out_timed = int(state.get("turn_output_tok") or 0) if state_matches_turn else 0
-    turn_tok_per_s = (turn_out_timed / turn_model_s) if turn_model_s > 0 else 0.0
-
-    total_model_s = float(state.get("total_model_s") or 0.0)
-    total_out_timed = int(state.get("total_output_tok_timed") or 0)
-    session_tok_per_s = (total_out_timed / total_model_s) if total_model_s > 0 else 0.0
+    is_running = timing["is_running"]
+    turn_latency_s = timing["turn_latency_s"]
+    turn_model_s = timing["turn_model_s"]
+    total_model_s = timing["total_model_s"]
+    turn_tok_per_s = timing["turn_tok_per_s"]
+    session_tok_per_s = timing["session_tok_per_s"]
 
     rev_steps = recent_steps[::-1]
     if full_steps:
@@ -1840,7 +1654,7 @@ def collect_snapshot(
         "recentStepsTruncated": steps_truncated,
         "modelBreakdown": model_breakdown,
         "conversations": conv_list,
-        "updatedAt": int(now * 1000),
+        "updatedAt": int(time.time() * 1000),
     }
 
 
