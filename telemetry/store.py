@@ -14,13 +14,13 @@ from typing import Any
 
 from telemetry.pricing import PricingCatalog, calc_cost_usd
 from telemetry.timing import (
+    JsonFileCache,
     compute_turn_metrics,
-    file_sig,
     get_cached_transcript,
+    get_state_path,
     load_json_safe,
     parse_iso_ts,
     read_transcript,
-    save_json_safe,
 )
 
 
@@ -92,34 +92,7 @@ class SettingsStore:
     """Thread-safe reader/writer for `settings.json` UI preferences and refresh interval."""
 
     def __init__(self, settings_path: Path | str) -> None:
-        self._path = Path(settings_path)
-        self._lock = threading.RLock()
-        self._rev = 0
-        self._sig: tuple[int, int, int] | None = None
-        self._data: dict[str, Any] = {}
-
-    def _load_raw(self) -> dict[str, Any]:
-        with self._lock:
-            sig = file_sig(self._path, self._rev)
-            if sig[0] == 0:
-                self._sig = sig
-                self._data = {}
-                return {}
-            if self._sig == sig:
-                return self._data
-            data = load_json_safe(self._path, {})
-            if not isinstance(data, dict):
-                data = {}
-            self._sig = sig
-            self._data = data
-            return data
-
-    def _save_raw(self, cfg: dict[str, Any]) -> None:
-        save_json_safe(self._path, cfg)
-        with self._lock:
-            self._rev += 1
-            self._sig = None
-            self._data = dict(cfg)
+        self._cache = JsonFileCache(settings_path)
 
     def _build_prefs(self, cfg: dict[str, Any]) -> dict[str, Any]:
         raw = cfg.get("uiPreferences") if isinstance(cfg.get("uiPreferences"), dict) else None
@@ -155,26 +128,24 @@ class SettingsStore:
         return max(MIN_REFRESH_MS, min(MAX_REFRESH_MS, ms))
 
     def refresh_interval_ms(self) -> int:
-        return self._extract_refresh_ms(self._load_raw())
+        cfg, _, _ = self._cache.load()
+        return self._extract_refresh_ms(cfg)
 
     def set_refresh_interval_ms(self, ms: int) -> int:
         clamped = max(MIN_REFRESH_MS, min(MAX_REFRESH_MS, int(ms)))
-        with self._lock:
-            cfg = load_json_safe(self._path, {})
-            if not isinstance(cfg, dict):
-                cfg = {}
+
+        def _update(cfg: dict[str, Any]) -> int:
             cfg["refreshIntervalMs"] = clamped
-            self._save_raw(cfg)
-        return clamped
+            return clamped
+
+        return int(self._cache.mutate(_update))
 
     def ui_preferences(self) -> dict[str, Any]:
-        return self._build_prefs(self._load_raw())
+        cfg, _, _ = self._cache.load()
+        return self._build_prefs(cfg)
 
     def update_ui_preferences(self, args: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            cfg = load_json_safe(self._path, {})
-            if not isinstance(cfg, dict):
-                cfg = {}
+        def _update(cfg: dict[str, Any]) -> dict[str, Any]:
             cur = self._build_prefs(cfg)
 
             sections = args.get("visibleSections")
@@ -216,11 +187,12 @@ class SettingsStore:
                 "recordCols": cur["recordCols"],
                 "cardStyle": cur["cardStyle"],
             }
-            self._save_raw(cfg)
             return cur
 
+        return self._cache.mutate(_update)
+
     def snapshot_fields(self) -> dict[str, Any]:
-        cfg = self._load_raw()
+        cfg, _, _ = self._cache.load()
         return {
             "refreshIntervalMs": self._extract_refresh_ms(cfg),
             "uiPreferences": self._build_prefs(cfg),
@@ -298,13 +270,39 @@ class TelemetryStore:
                     pass
         return result
 
+    def _sum_day_entries(self, entries: list[dict[str, Any]], day_start: float) -> tuple[float, int, bool]:
+        conv_cost_usd = 0.0
+        conv_tokens = 0
+        conv_had_today = False
+        last_known_model = "unknown"
+        for item in entries:
+            t = item.get("type")
+            if t == "PLANNER_RESPONSE":
+                if item.get("model"):
+                    last_known_model = str(item.get("model"))
+            elif t != "CHECKPOINT":
+                continue
+            ts = parse_iso_ts(item.get("created_at"))
+            if ts is None or ts < day_start:
+                continue
+            p_in = int(item.get("input_tokens") or 0)
+            p_cache = int(item.get("cache_read_tokens") or 0)
+            p_out = int(item.get("output_tokens") or 0)
+            if p_in == 0 and p_cache == 0 and p_out == 0:
+                continue
+            conv_had_today = True
+            p_model = str(item.get("model") or last_known_model or "unknown")
+            p_pricing = self._pricing.resolve(p_model)
+            step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
+            conv_cost_usd += step_usd
+            conv_tokens += p_in + p_cache + p_out
+        return conv_cost_usd, conv_tokens, conv_had_today
+
     def collect_today_totals(
         self,
         usd_to_cny: float,
         *,
         scanned_convs: list[tuple[str, Path, float, int, int]] | None = None,
-        preloaded_path: Path | None = None,
-        preloaded_entries: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Sum estimated cost and tokens across all conversations for the current local day."""
         now = time.time()
@@ -353,37 +351,9 @@ class TelemetryStore:
                     today_convs += 1
                 continue
 
-            if preloaded_path is not None and preloaded_entries is not None and tx == preloaded_path:
-                tx_entries = preloaded_entries
-            else:
-                tx_entries = read_transcript(tx, cache=False)
-
-            conv_cost_usd = 0.0
-            conv_tokens = 0
-            conv_had_today = False
-            last_known_model = "unknown"
-            for item in tx_entries:
-                t = item.get("type")
-                if t == "PLANNER_RESPONSE":
-                    if item.get("model"):
-                        last_known_model = str(item.get("model"))
-                elif t != "CHECKPOINT":
-                    continue
-                ts = parse_iso_ts(item.get("created_at"))
-                if ts is None or ts < day_start:
-                    continue
-                p_in = int(item.get("input_tokens") or 0)
-                p_cache = int(item.get("cache_read_tokens") or 0)
-                p_out = int(item.get("output_tokens") or 0)
-                if p_in == 0 and p_cache == 0 and p_out == 0:
-                    continue
-                conv_had_today = True
-                p_model = str(item.get("model") or last_known_model or "unknown")
-                p_pricing = self._pricing.resolve(p_model)
-                step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
-                conv_cost_usd += step_usd
-                conv_tokens += p_in + p_cache + p_out
-
+            conv_cost_usd, conv_tokens, conv_had_today = self._sum_day_entries(
+                read_transcript(tx, cache=False), day_start
+            )
             with self._lock:
                 self._today_file_cache[tx_key] = (
                     day_key, mtime_ns, size, p_sig, o_sig,
@@ -411,7 +381,6 @@ class TelemetryStore:
         conversation_id: str | None = None,
         *,
         full_steps: bool = False,
-        steps_limit: int | None = None,
     ) -> dict[str, Any]:
         """Assemble the full or truncated telemetry snapshot for the requested or active conversation."""
         self._pricing.maybe_trigger_background_sync()
@@ -438,12 +407,14 @@ class TelemetryStore:
         conv_list: list[dict[str, Any]] = []
         target_id = (conversation_id or "").strip()
         target_path: Path | None = None
+        target_file_sig: tuple[int, int] | None = None
 
         for cid, tx_path, mtime, mtime_ns, size in scanned:
             if not target_id:
                 target_id = cid
             if cid == target_id:
                 target_path = tx_path
+                target_file_sig = (mtime_ns, size)
             db_title = (db_map.get(cid) or {}).get("title") or ""
             title = db_title or cid[:8]
             if not db_title:
@@ -491,13 +462,11 @@ class TelemetryStore:
             }
 
         entries = read_transcript(target_path)
-        today_totals = self.collect_today_totals(
-            usd_to_cny,
-            scanned_convs=scanned,
-            preloaded_path=target_path,
-            preloaded_entries=entries,
-        )
-        state_path = self._brain_dir / target_id / "scratch" / ".telemetry_state.json"
+        local_now = dt.datetime.now().astimezone()
+        day_key = local_now.strftime("%Y-%m-%d")
+        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        p_sig, o_sig = self._pricing.signatures()
+        state_path = get_state_path(str(self._brain_dir / target_id), target_id)
         state = load_json_safe(state_path, {})
 
         planner_steps: list[tuple[int, dict[str, Any]]] = []
@@ -528,6 +497,9 @@ class TelemetryStore:
         turn_out = 0
         total_cost_usd = 0.0
         turn_cost_usd = 0.0
+        target_today_cost_usd = 0.0
+        target_today_tokens = 0
+        target_had_today = False
         recent_steps: list[dict[str, Any]] = []
         model_stats: dict[str, dict[str, Any]] = {}
         last_known_model = "unknown"
@@ -546,6 +518,11 @@ class TelemetryStore:
             total_cache += p_cache
             total_out += p_out
             total_cost_usd += c_usd
+            step_ts = parse_iso_ts(p.get("created_at"))
+            if step_ts is not None and step_ts >= day_start and (p_in > 0 or p_cache > 0 or p_out > 0):
+                target_had_today = True
+                target_today_cost_usd += c_usd
+                target_today_tokens += p_in + p_cache + p_out
             is_current_turn = idx > last_turn_entry_idx
             if is_current_turn:
                 turn_in += p_in
@@ -580,6 +557,14 @@ class TelemetryStore:
                 "inCurrentTurn": is_current_turn,
                 "createdAt": p.get("created_at") or "",
             })
+
+        if target_file_sig is not None:
+            with self._lock:
+                self._today_file_cache[str(target_path)] = (
+                    day_key, target_file_sig[0], target_file_sig[1], p_sig, o_sig,
+                    target_today_cost_usd, target_today_tokens, target_had_today,
+                )
+        today_totals = self.collect_today_totals(usd_to_cny, scanned_convs=scanned)
 
         model_breakdown: list[dict[str, Any]] = []
         for ms in sorted(model_stats.values(), key=lambda x: (-x["costUsd"], -x["steps"])):
@@ -641,7 +626,7 @@ class TelemetryStore:
             out_steps = rev_steps
             steps_truncated = False
         else:
-            lim = max(1, int(steps_limit)) if (steps_limit is not None and steps_limit > 0) else self._default_lite_steps
+            lim = self._default_lite_steps
             out_steps = rev_steps[:lim]
             steps_truncated = len(rev_steps) > lim
 

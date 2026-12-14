@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
@@ -62,7 +62,6 @@ TOOLS = [
             "properties": {
                 "conversationId": {"type": "string"},
                 "fullSteps": {"type": "boolean"},
-                "stepsLimit": {"type": "integer"},
             },
         },
         "_meta": {
@@ -79,21 +78,6 @@ TOOLS = [
                 "refreshIntervalMs": {"type": "integer"},
             },
             "required": ["refreshIntervalMs"],
-        },
-        "_meta": {
-            "ui": {"visibility": ["app"]},
-        },
-    },
-    {
-        "name": "set_visible_sections",
-        "title": "保存面板显示模块配置",
-        "description": "供用量监控面板持久化各模块显示开关及每页条数设置。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "visibleSections": {"type": "object"},
-                "pageSize": {"type": "integer"},
-            },
         },
         "_meta": {
             "ui": {"visibility": ["app"]},
@@ -133,6 +117,7 @@ TOOLS = [
                 "outputPerM": {"type": "number"},
                 "contextWindow": {"type": "integer"},
                 "usdToCny": {"type": "number"},
+                "customRate": {"type": "boolean"},
                 "providerName": {"type": "string"},
                 "providerOfficial": {"type": "boolean"},
                 "tiers": {"type": "array"},
@@ -174,18 +159,22 @@ def send_msg(obj: dict[str, Any]) -> None:
     sys.stdout.buffer.flush()
 
 
-def _tool_ok(req_id: Any, text: str, structured: dict[str, Any]) -> None:
-    send_msg({
+def _tool_ok_payload(req_id: Any, text: str, structured: dict[str, Any]) -> dict[str, Any]:
+    return {
         "jsonrpc": "2.0",
         "id": req_id,
         "result": {
             "content": [{"type": "text", "text": text}],
             "structuredContent": structured,
         },
-    })
+    }
 
 
-def handle_request(msg: dict[str, Any]) -> None:
+def handle_request(
+    msg: dict[str, Any],
+    *,
+    emit: Callable[[dict[str, Any]], None] = send_msg,
+) -> None:
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
@@ -196,7 +185,7 @@ def handle_request(msg: dict[str, Any]) -> None:
 
     if method == "initialize":
         proto = params.get("protocolVersion") or "2024-11-05"
-        send_msg({
+        emit({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
@@ -208,22 +197,22 @@ def handle_request(msg: dict[str, Any]) -> None:
         return
 
     if method == "ping":
-        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
         return
 
     if method == "tools/list":
-        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
         return
 
     if method == "resources/list":
-        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}})
         return
 
     if method == "resources/read":
         uri = params.get("uri")
         if uri == APP_URI and HTML_PATH.is_file():
             html = HTML_PATH.read_text(encoding="utf-8")
-            send_msg({
+            emit({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
@@ -238,7 +227,7 @@ def handle_request(msg: dict[str, Any]) -> None:
                 },
             })
         else:
-            send_msg({
+            emit({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": f"Resource not found: {uri}"},
@@ -250,32 +239,24 @@ def handle_request(msg: dict[str, Any]) -> None:
         args = params.get("arguments") or {}
         if name == "set_refresh_interval":
             saved = SETTINGS_STORE.set_refresh_interval_ms(int(args.get("refreshIntervalMs") or DEFAULT_REFRESH_MS))
-            _tool_ok(req_id, f"refreshIntervalMs={saved}", {"refreshIntervalMs": saved})
-            return
-        if name == "set_visible_sections":
-            saved_prefs = SETTINGS_STORE.update_ui_preferences(args)
-            legacy = {"visibleSections": saved_prefs["visibleSections"], "pageSize": saved_prefs["pageSize"]}
-            _tool_ok(req_id, json.dumps(legacy, ensure_ascii=True), {**legacy, "uiPreferences": saved_prefs})
+            emit(_tool_ok_payload(req_id, f"refreshIntervalMs={saved}", {"refreshIntervalMs": saved}))
             return
         if name == "set_ui_preferences":
             saved_prefs = SETTINGS_STORE.update_ui_preferences(args)
-            _tool_ok(req_id, json.dumps(saved_prefs, ensure_ascii=True), {"uiPreferences": saved_prefs})
+            emit(_tool_ok_payload(req_id, json.dumps(saved_prefs, ensure_ascii=True), {"uiPreferences": saved_prefs}))
             return
         if name == "save_model_pricing":
             res_obj = PRICING_CATALOG.save_override(args)
-            _tool_ok(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj)
+            emit(_tool_ok_payload(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj))
             return
         if name == "sync_online_pricing":
             res_obj = PRICING_CATALOG.sync_online(str(args.get("modelKey") or ""))
-            _tool_ok(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj)
+            emit(_tool_ok_payload(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj))
             return
         if name in ("open_telemetry", "get_telemetry_snapshot"):
-            raw_limit = args.get("stepsLimit")
-            parsed_limit = int(raw_limit) if isinstance(raw_limit, (int, float)) and raw_limit > 0 else None
             snap = TELEMETRY_STORE.collect_snapshot(
                 args.get("conversationId"),
                 full_steps=bool(args.get("fullSteps")),
-                steps_limit=parsed_limit,
             )
             summary = (
                 f"{snap.get('turns', 0)}轮{snap.get('steps', 0)}步 · "
@@ -284,17 +265,17 @@ def handle_request(msg: dict[str, Any]) -> None:
                 if not snap.get("empty")
                 else "暂无会话记录"
             )
-            _tool_ok(req_id, summary, snap)
+            emit(_tool_ok_payload(req_id, summary, snap))
             return
 
-        send_msg({
+        emit({
             "jsonrpc": "2.0",
             "id": req_id,
             "error": {"code": -32602, "message": f"Unknown tool: {name}"},
         })
         return
 
-    send_msg({
+    emit({
         "jsonrpc": "2.0",
         "id": req_id,
         "error": {"code": -32601, "message": f"Method not found: {method}"},

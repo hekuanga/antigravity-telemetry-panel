@@ -14,7 +14,6 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from telemetry.timing import (  # noqa: E402
-    get_state_path,
     handle_post_invocation,
     handle_pre_invocation,
 )
