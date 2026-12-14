@@ -38,10 +38,23 @@ LITELLM_PRICES_URL = (
 FX_PRIMARY_URL = "https://open.er-api.com/v6/latest/USD"
 FX_FALLBACK_URL = "https://api.frankfurter.app/latest?from=USD&to=CNY"
 AUTO_SYNC_INTERVAL_S = 24 * 3600
+AUTO_SYNC_DELAY_S = 12.0
+DEFAULT_LITE_STEPS = 20
 
-_TODAY_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-_ONLINE_CACHE: dict[str, Any] = {"mtime": -1.0, "data": {}}
+_TODAY_CACHE: dict[str, Any] = {"ts": 0.0, "sig": None, "data": None}
+_TODAY_FILE_CACHE: dict[str, tuple[str, int, int, Any, Any, float, int, bool]] = {}
+_TRANSCRIPT_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+_MAX_TRANSCRIPT_CACHE = 8
+
+_ONLINE_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
+_PRICING_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}, "index": None}
+_SETTINGS_CACHE: dict[str, Any] = {"sig": None, "rev": 0, "data": {}}
+_RESOLVED_PRICING_CACHE: dict[tuple[Any, Any, str], dict[str, Any]] = {}
+_RESOLVED_CACHE_SIG: tuple[Any, Any] | None = None
+
 _AUTO_SYNC_LOCK = threading.Lock()
+_SYNC_EXEC_LOCK = threading.Lock()
+_CACHE_LOCK = threading.RLock()
 _AUTO_SYNC_STARTED = False
 
 
@@ -53,23 +66,80 @@ def load_json_safe(path: Path, default: Any) -> Any:
 
 
 def save_json_safe(path: Path, data: Any) -> None:
+    tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
-DEFAULT_VISIBLE_SECTIONS = {
-    "context": True,
-    "session": True,
-    "today": True,
-    "records": True,
+ALL_MODULE_IDS = ("hero", "context", "session", "today", "records")
+
+DEFAULT_VISIBLE_SECTIONS = {k: True for k in ALL_MODULE_IDS}
+
+DEFAULT_UI_PREFS: dict[str, Any] = {
+    "preset": "balanced",
+    "moduleOrder": list(ALL_MODULE_IDS),
+    "showPriceSub": False,
+    "showTokenSplit": False,
+    "recordCols": "compact",
+    "cardStyle": "seamless",
 }
 
 
+def _normalize_module_order(raw_order: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(raw_order, list):
+        for item in raw_order:
+            k = str(item or "")
+            if k in ALL_MODULE_IDS and k not in out:
+                out.append(k)
+    for k in ALL_MODULE_IDS:
+        if k not in out:
+            out.append(k)
+    return out
+
+
+def _file_sig(path: Path, rev: int = 0) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size), rev)
+    except Exception:
+        return (0, 0, rev)
+
+
+def load_settings_cached() -> dict[str, Any]:
+    sig = _file_sig(SETTINGS_PATH, int(_SETTINGS_CACHE.get("rev") or 0))
+    if sig[0] == 0:
+        _SETTINGS_CACHE["sig"] = sig
+        _SETTINGS_CACHE["data"] = {}
+        return {}
+    if _SETTINGS_CACHE.get("sig") == sig:
+        return _SETTINGS_CACHE.get("data") or {}
+    data = load_json_safe(SETTINGS_PATH, {})
+    if not isinstance(data, dict):
+        data = {}
+    _SETTINGS_CACHE["sig"] = sig
+    _SETTINGS_CACHE["data"] = data
+    return data
+
+
+def _save_settings_cached(cfg: dict[str, Any]) -> None:
+    _SETTINGS_CACHE["rev"] = int(_SETTINGS_CACHE.get("rev") or 0) + 1
+    _SETTINGS_CACHE["sig"] = None
+    save_json_safe(SETTINGS_PATH, cfg)
+
+
 def get_visible_sections() -> dict[str, bool]:
-    cfg = load_json_safe(SETTINGS_PATH, {})
+    cfg = load_settings_cached()
     raw = cfg.get("visibleSections") if isinstance(cfg, dict) else None
     out = dict(DEFAULT_VISIBLE_SECTIONS)
     if isinstance(raw, dict):
@@ -79,28 +149,8 @@ def get_visible_sections() -> dict[str, bool]:
     return out
 
 
-def set_visible_sections(sections: dict[str, Any] | None = None, page_size: Any = None) -> dict[str, Any]:
-    cur = get_visible_sections()
-    if isinstance(sections, dict):
-        for k in cur:
-            if k in sections:
-                cur[k] = bool(sections[k])
-    cfg = load_json_safe(SETTINGS_PATH, {})
-    if not isinstance(cfg, dict):
-        cfg = {}
-    cfg["visibleSections"] = cur
-    if page_size is not None:
-        try:
-            ps = int(page_size)
-            cfg["pageSize"] = 0 if ps <= 0 else max(4, min(50, ps))
-        except Exception:
-            pass
-    save_json_safe(SETTINGS_PATH, cfg)
-    return cur
-
-
 def get_page_size() -> int:
-    cfg = load_json_safe(SETTINGS_PATH, {})
+    cfg = load_settings_cached()
     try:
         ps = int(cfg.get("pageSize", 0))
     except Exception:
@@ -108,8 +158,93 @@ def get_page_size() -> int:
     return 0 if ps <= 0 else max(4, min(50, ps))
 
 
-def get_refresh_interval_ms() -> int:
+def get_ui_preferences() -> dict[str, Any]:
+    cfg = load_settings_cached()
+    raw = cfg.get("uiPreferences") if isinstance(cfg, dict) else None
+    prefs: dict[str, Any] = {
+        **DEFAULT_UI_PREFS,
+        "moduleOrder": list(DEFAULT_UI_PREFS["moduleOrder"]),
+        "visibleSections": get_visible_sections(),
+        "pageSize": get_page_size(),
+    }
+    if isinstance(raw, dict):
+        preset = str(raw.get("preset") or "").strip()
+        if preset in ("minimal", "balanced", "full", "custom"):
+            prefs["preset"] = preset
+        if "moduleOrder" in raw:
+            prefs["moduleOrder"] = _normalize_module_order(raw.get("moduleOrder"))
+        if "showPriceSub" in raw:
+            prefs["showPriceSub"] = bool(raw["showPriceSub"])
+        if "showTokenSplit" in raw:
+            prefs["showTokenSplit"] = bool(raw["showTokenSplit"])
+        rc = str(raw.get("recordCols") or "").strip()
+        if rc in ("compact", "full"):
+            prefs["recordCols"] = rc
+        cs = str(raw.get("cardStyle") or "").strip()
+        if cs in ("seamless", "cards"):
+            prefs["cardStyle"] = cs
+    return prefs
+
+
+def set_ui_preferences(args: dict[str, Any]) -> dict[str, Any]:
     cfg = load_json_safe(SETTINGS_PATH, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cur = get_ui_preferences()
+
+    sections = args.get("visibleSections")
+    if isinstance(sections, dict):
+        vis = dict(cur["visibleSections"])
+        for k in vis:
+            if k in sections:
+                vis[k] = bool(sections[k])
+        cur["visibleSections"] = vis
+        cfg["visibleSections"] = vis
+
+    if args.get("pageSize") is not None:
+        try:
+            ps = int(args.get("pageSize"))
+            clamped = 0 if ps <= 0 else max(4, min(50, ps))
+            cur["pageSize"] = clamped
+            cfg["pageSize"] = clamped
+        except Exception:
+            pass
+
+    preset = str(args.get("preset") or "").strip()
+    if preset in ("minimal", "balanced", "full", "custom"):
+        cur["preset"] = preset
+    if "moduleOrder" in args:
+        cur["moduleOrder"] = _normalize_module_order(args.get("moduleOrder"))
+    if "showPriceSub" in args:
+        cur["showPriceSub"] = bool(args.get("showPriceSub"))
+    if "showTokenSplit" in args:
+        cur["showTokenSplit"] = bool(args.get("showTokenSplit"))
+    rc = str(args.get("recordCols") or "").strip()
+    if rc in ("compact", "full"):
+        cur["recordCols"] = rc
+    cs = str(args.get("cardStyle") or "").strip()
+    if cs in ("seamless", "cards"):
+        cur["cardStyle"] = cs
+
+    cfg["uiPreferences"] = {
+        "preset": cur["preset"],
+        "moduleOrder": cur["moduleOrder"],
+        "showPriceSub": cur["showPriceSub"],
+        "showTokenSplit": cur["showTokenSplit"],
+        "recordCols": cur["recordCols"],
+        "cardStyle": cur["cardStyle"],
+    }
+    _save_settings_cached(cfg)
+    return cur
+
+
+def set_visible_sections(sections: dict[str, Any] | None = None, page_size: Any = None) -> dict[str, Any]:
+    res = set_ui_preferences({"visibleSections": sections, "pageSize": page_size})
+    return res["visibleSections"]
+
+
+def get_refresh_interval_ms() -> int:
+    cfg = load_settings_cached()
     try:
         ms = int(cfg.get("refreshIntervalMs", DEFAULT_REFRESH_MS))
     except Exception:
@@ -123,8 +258,11 @@ def set_refresh_interval_ms(ms: int) -> int:
     if not isinstance(cfg, dict):
         cfg = {}
     cfg["refreshIntervalMs"] = clamped
-    save_json_safe(SETTINGS_PATH, cfg)
+    _save_settings_cached(cfg)
     return clamped
+
+
+_ISO_SUBSEC_RE = re.compile(r"(\.\d{6})\d+")
 
 
 def parse_iso_ts(value: str | None) -> float | None:
@@ -134,26 +272,55 @@ def parse_iso_ts(value: str | None) -> float | None:
         s = value.strip()
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
-        s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+        s = _ISO_SUBSEC_RE.sub(r"\1", s)
         return dt.datetime.fromisoformat(s).timestamp()
     except Exception:
         return None
 
 
+def _load_pricing_bundle() -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
+    with _CACHE_LOCK:
+        rev = int(_PRICING_CACHE.get("rev") or 0)
+        sig = _file_sig(PRICING_PATH, rev)
+        if _PRICING_CACHE.get("sig") == sig and _PRICING_CACHE.get("index") is not None:
+            return _PRICING_CACHE["data"], sig, _PRICING_CACHE["index"]
+        data = load_json_safe(PRICING_PATH, {}) if sig[0] > 0 else {}
+        if not isinstance(data, dict):
+            data = {}
+        models = data.get("models") if isinstance(data.get("models"), dict) else {}
+        index = _build_model_index(models)
+        _PRICING_CACHE["sig"] = sig
+        _PRICING_CACHE["data"] = data
+        _PRICING_CACHE["index"] = index
+        return data, sig, index
+
+
+def _load_online_bundle() -> tuple[dict[str, Any], tuple[int, int, int], tuple[dict[str, Any], dict[str, Any]]]:
+    with _CACHE_LOCK:
+        rev = int(_ONLINE_CACHE.get("rev") or 0)
+        sig = _file_sig(ONLINE_PRICING_PATH, rev)
+        if sig[0] == 0:
+            empty_idx: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
+            if _ONLINE_CACHE.get("sig") != sig:
+                _ONLINE_CACHE["sig"] = sig
+                _ONLINE_CACHE["data"] = {}
+                _ONLINE_CACHE["index"] = empty_idx
+            return {}, sig, empty_idx
+        if _ONLINE_CACHE.get("sig") == sig and _ONLINE_CACHE.get("index") is not None:
+            return _ONLINE_CACHE["data"], sig, _ONLINE_CACHE["index"]
+        data = load_json_safe(ONLINE_PRICING_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        models = data.get("models") if isinstance(data.get("models"), dict) else {}
+        index = _build_model_index(models)
+        _ONLINE_CACHE["sig"] = sig
+        _ONLINE_CACHE["data"] = data
+        _ONLINE_CACHE["index"] = index
+        return data, sig, index
+
+
 def load_online_pricing() -> dict[str, Any]:
-    if not ONLINE_PRICING_PATH.is_file():
-        return {}
-    try:
-        mtime = ONLINE_PRICING_PATH.stat().st_mtime
-    except Exception:
-        return {}
-    if _ONLINE_CACHE.get("mtime") == mtime:
-        return _ONLINE_CACHE.get("data") or {}
-    data = load_json_safe(ONLINE_PRICING_PATH, {})
-    if not isinstance(data, dict):
-        data = {}
-    _ONLINE_CACHE["mtime"] = mtime
-    _ONLINE_CACHE["data"] = data
+    data, _, _ = _load_online_bundle()
     return data
 
 
@@ -166,6 +333,8 @@ _NON_STANDARD_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _ABOVE_K_INPUT_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
+_VERSION_DOT_RE = re.compile(r"(?<=\d)\.(?=\d)")
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|max|minimal|thinking)$")
 
 
 def _normalize_model_key(name: str) -> str:
@@ -179,22 +348,34 @@ def _normalize_model_key(name: str) -> str:
 
 def _canonical_version_key(name: str) -> str:
     """Unify dot/dash version separators (e.g. claude-sonnet-4.5 == claude-sonnet-4-5)."""
-    return re.sub(r"(?<=\d)\.(?=\d)", "-", _normalize_model_key(name))
+    return _VERSION_DOT_RE.sub("-", _normalize_model_key(name))
 
 
 def _strip_effort_suffix(name: str) -> str:
-    return re.sub(r"-(low|medium|high|max|minimal|thinking)$", "", name)
+    return _EFFORT_SUFFIX_RE.sub("", name)
 
 
-def _match_from_map(model_name: str, table: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    if not table or not model_name:
+def _build_model_index(table: dict[str, Any]) -> tuple[dict[str, tuple[str, dict[str, Any]]], dict[str, tuple[str, dict[str, Any]]]]:
+    lower_map: dict[str, tuple[str, dict[str, Any]]] = {}
+    canon_map: dict[str, tuple[str, dict[str, Any]]] = {}
+    for k, v in table.items():
+        if isinstance(v, dict):
+            lower_map[k.lower()] = (k, v)
+            canon_map[_canonical_version_key(k)] = (k, v)
+    return lower_map, canon_map
+
+
+def _match_from_index(
+    model_name: str,
+    lower_map: dict[str, tuple[str, dict[str, Any]]],
+    canon_map: dict[str, tuple[str, dict[str, Any]]],
+) -> tuple[str, dict[str, Any]] | None:
+    if not lower_map or not model_name:
         return None
     norm = _normalize_model_key(model_name)
     canon = _canonical_version_key(model_name)
     stripped = _strip_effort_suffix(norm)
     stripped_canon = _strip_effort_suffix(canon)
-    lower_map = {k.lower(): (k, v) for k, v in table.items() if isinstance(v, dict)}
-    canon_map = {_canonical_version_key(k): (k, v) for k, v in table.items() if isinstance(v, dict)}
 
     for cand in (norm, stripped):
         if cand in lower_map:
@@ -216,6 +397,13 @@ def _match_from_map(model_name: str, table: dict[str, Any]) -> tuple[str, dict[s
             best_key = k_canon
             best_pair = pair
     return best_pair
+
+
+def _match_from_map(model_name: str, table: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if not table or not model_name:
+        return None
+    lower_map, canon_map = _build_model_index(table)
+    return _match_from_index(model_name, lower_map, canon_map)
 
 
 def _extract_tiers(val: dict[str, Any]) -> list[dict[str, Any]]:
@@ -270,12 +458,40 @@ def resolve_model_pricing(
     online_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve model pricing with priority: local pricing.json -> online cache -> default."""
-    local_models = pricing_cfg.get("models") or {}
-    hit = _match_from_map(model_name, local_models)
+    global _RESOLVED_CACHE_SIG
+    with _CACHE_LOCK:
+        use_cached = (
+            pricing_cfg is _PRICING_CACHE.get("data")
+            and (online_cfg is None or online_cfg is _ONLINE_CACHE.get("data"))
+        )
+        if use_cached:
+            p_sig = _PRICING_CACHE.get("sig")
+            o_sig = _ONLINE_CACHE.get("sig") if online_cfg is not None else None
+            pair_sig = (p_sig, o_sig)
+            if _RESOLVED_CACHE_SIG != pair_sig:
+                _RESOLVED_PRICING_CACHE.clear()
+                _RESOLVED_CACHE_SIG = pair_sig
+            cache_key = (p_sig, o_sig, model_name)
+            cached = _RESOLVED_PRICING_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            local_idx = _PRICING_CACHE.get("index") or ({}, {})
+            online_idx = (_ONLINE_CACHE.get("index") or ({}, {})) if online_cfg is not None else ({}, {})
+        else:
+            local_idx = None
+            online_idx = None
+            p_sig = None
+            o_sig = None
+
+    if local_idx is not None:
+        hit = _match_from_index(model_name, local_idx[0], local_idx[1])
+    else:
+        hit = _match_from_map(model_name, pricing_cfg.get("models") or {})
+
     if hit:
         k, val = hit
         pname, pofficial = _normalize_saved_provider(val.get("provider_name"), val.get("provider_official"))
-        return {
+        res = {
             "input_per_m": float(val.get("input_per_m", 1.25)),
             "cache_read_per_m": float(val.get("cache_read_per_m", 0.125)),
             "output_per_m": float(val.get("output_per_m", 10.0)),
@@ -286,13 +502,21 @@ def resolve_model_pricing(
             "source": "local",
             "matchedKey": k,
         }
+        if use_cached:
+            with _CACHE_LOCK:
+                if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
+                    _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
+        return res
 
-    online_models = (online_cfg or {}).get("models") or {}
-    hit = _match_from_map(model_name, online_models)
+    if online_idx is not None:
+        hit = _match_from_index(model_name, online_idx[0], online_idx[1])
+    else:
+        hit = _match_from_map(model_name, (online_cfg or {}).get("models") or {})
+
     if hit:
         k, val = hit
         pname, pofficial = _normalize_saved_provider(val.get("provider_name"), val.get("provider_official"))
-        return {
+        res = {
             "input_per_m": float(val.get("input_per_m", 1.25)),
             "cache_read_per_m": float(val.get("cache_read_per_m", 0.125)),
             "output_per_m": float(val.get("output_per_m", 10.0)),
@@ -303,9 +527,14 @@ def resolve_model_pricing(
             "source": "online",
             "matchedKey": k,
         }
+        if use_cached:
+            with _CACHE_LOCK:
+                if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
+                    _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
+        return res
 
     default = pricing_cfg.get("default") or {}
-    return {
+    res = {
         "input_per_m": float(default.get("input_per_m", 1.25)),
         "cache_read_per_m": float(default.get("cache_read_per_m", 0.125)),
         "output_per_m": float(default.get("output_per_m", 10.0)),
@@ -316,6 +545,11 @@ def resolve_model_pricing(
         "source": "default",
         "matchedKey": "default",
     }
+    if use_cached:
+        with _CACHE_LOCK:
+            if _RESOLVED_CACHE_SIG == (p_sig, o_sig):
+                _RESOLVED_PRICING_CACHE[(p_sig, o_sig, model_name)] = res
+    return res
 
 
 def resolve_usd_to_cny(pricing_cfg: dict[str, Any], online_cfg: dict[str, Any]) -> tuple[float, str]:
@@ -343,7 +577,7 @@ def resolve_usd_to_cny(pricing_cfg: dict[str, Any], online_cfg: dict[str, Any]) 
 
 
 def maybe_trigger_background_sync(online_cfg: dict[str, Any]) -> None:
-    """Silently sync online FX rate and public prices once per 24h without blocking UI."""
+    """Silently schedule delayed background sync of online FX/prices once per 24h without contending startup."""
     global _AUTO_SYNC_STARTED
     synced_at_ms = int((online_cfg or {}).get("syncedAt") or 0)
     has_fx = float((online_cfg or {}).get("usdToCny") or 0) > 0
@@ -356,11 +590,18 @@ def maybe_trigger_background_sync(online_cfg: dict[str, Any]) -> None:
 
     def _worker() -> None:
         try:
+            latest = load_online_pricing()
+            s_ms = int((latest or {}).get("syncedAt") or 0)
+            s_fx = float((latest or {}).get("usdToCny") or 0) > 0
+            if s_ms > 0 and s_fx and (time.time() - s_ms / 1000.0) < AUTO_SYNC_INTERVAL_S:
+                return
             sync_online_pricing()
         except Exception:
             pass
 
-    threading.Thread(target=_worker, daemon=True).start()
+    timer = threading.Timer(AUTO_SYNC_DELAY_S, _worker)
+    timer.daemon = True
+    timer.start()
 
 
 def save_model_pricing_override(args: dict[str, Any]) -> dict[str, Any]:
@@ -408,7 +649,11 @@ def save_model_pricing_override(args: dict[str, Any]) -> dict[str, Any]:
         cfg["models"][model_key] = entry
 
     save_json_safe(PRICING_PATH, cfg)
-    _TODAY_CACHE["data"] = None
+    with _CACHE_LOCK:
+        _PRICING_CACHE["rev"] = int(_PRICING_CACHE.get("rev") or 0) + 1
+        _PRICING_CACHE["sig"] = None
+        _RESOLVED_PRICING_CACHE.clear()
+        _TODAY_CACHE["data"] = None
     return {"ok": True, "modelKey": model_key, "usdToCny": cfg.get("usd_to_cny", 7.25)}
 
 
@@ -853,26 +1098,30 @@ def sync_online_pricing(model_query: str = "") -> dict[str, Any]:
     if not models and fx_rate is None:
         return {"ok": False, "error": "; ".join(errors) or "无法拉取在线价格与汇率"}
 
-    existing_online = load_online_pricing()
-    final_models = models if models else (existing_online.get("models") or {})
-    final_fx = fx_rate if fx_rate is not None else existing_online.get("usdToCny")
-    final_fx_provider = fx_provider or existing_online.get("fxProvider") or ""
-    final_provider = provider or existing_online.get("provider") or ""
-    synced_at = int(time.time() * 1000)
+    with _SYNC_EXEC_LOCK:
+        existing_online = load_online_pricing()
+        final_models = models if models else (existing_online.get("models") or {})
+        final_fx = fx_rate if fx_rate is not None else existing_online.get("usdToCny")
+        final_fx_provider = fx_provider or existing_online.get("fxProvider") or ""
+        final_provider = provider or existing_online.get("provider") or ""
+        synced_at = int(time.time() * 1000)
 
-    save_json_safe(
-        ONLINE_PRICING_PATH,
-        {
-            "provider": final_provider,
-            "syncedAt": synced_at,
-            "count": len(final_models),
-            "usdToCny": final_fx,
-            "fxProvider": final_fx_provider,
-            "models": final_models,
-        },
-    )
-    _ONLINE_CACHE["mtime"] = -1.0
-    _TODAY_CACHE["data"] = None
+        save_json_safe(
+            ONLINE_PRICING_PATH,
+            {
+                "provider": final_provider,
+                "syncedAt": synced_at,
+                "count": len(final_models),
+                "usdToCny": final_fx,
+                "fxProvider": final_fx_provider,
+                "models": final_models,
+            },
+        )
+        with _CACHE_LOCK:
+            _ONLINE_CACHE["rev"] = int(_ONLINE_CACHE.get("rev") or 0) + 1
+            _ONLINE_CACHE["sig"] = None
+            _RESOLVED_PRICING_CACHE.clear()
+            _TODAY_CACHE["data"] = None
 
     matched_model = None
     if model_query and final_models:
@@ -944,110 +1193,181 @@ def extract_title(entries: list[dict[str, Any]], conv_id: str) -> str:
     return conv_id[:8]
 
 
-def read_transcript(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+def read_transcript(path: Path, *, cache: bool = True) -> list[dict[str, Any]]:
+    try:
+        st = path.stat()
+    except Exception:
         return []
+    key = str(path)
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    if cache:
+        cached = _TRANSCRIPT_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
     out: list[dict[str, Any]] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fp:
+            loads = json.loads
             for line in fp:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    out.append(loads(line))
                 except Exception:
                     continue
     except Exception:
         return []
+
+    if cache:
+        if key in _TRANSCRIPT_CACHE:
+            _TRANSCRIPT_CACHE.pop(key, None)
+        elif len(_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
+            oldest = next(iter(_TRANSCRIPT_CACHE))
+            _TRANSCRIPT_CACHE.pop(oldest, None)
+        _TRANSCRIPT_CACHE[key] = (mtime_ns, size, out)
     return out
+
+
+def _scan_brain_transcripts() -> list[tuple[str, Path, float, int, int]]:
+    if not BRAIN_DIR.is_dir():
+        return []
+    found: list[tuple[str, Path, float, int, int]] = []
+    try:
+        with os.scandir(BRAIN_DIR) as it:
+            for entry in it:
+                if not entry.is_dir():
+                    continue
+                tx = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    st = tx.stat()
+                    found.append((entry.name, tx, float(st.st_mtime), int(st.st_mtime_ns), int(st.st_size)))
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    found.sort(key=lambda x: x[2], reverse=True)
+    return found
 
 
 def collect_today_totals(
     pricing_cfg: dict[str, Any],
     online_cfg: dict[str, Any],
     usd_to_cny: float,
+    *,
+    scanned_convs: list[tuple[str, Path, float, int, int]] | None = None,
+    preloaded_path: Path | None = None,
+    preloaded_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Sum estimated cost and tokens across all conversations for the current local day."""
     now = time.time()
+    local_now = dt.datetime.now().astimezone()
+    day_key = local_now.strftime("%Y-%m-%d")
+    use_bundle_cache = (
+        pricing_cfg is _PRICING_CACHE.get("data")
+        and online_cfg is _ONLINE_CACHE.get("data")
+    )
+    p_sig = _PRICING_CACHE.get("sig") if use_bundle_cache else None
+    o_sig = _ONLINE_CACHE.get("sig") if use_bundle_cache else None
+    today_sig = (day_key, p_sig, o_sig, round(float(usd_to_cny), 6))
+
     cached = _TODAY_CACHE.get("data")
-    if cached is not None and (now - float(_TODAY_CACHE.get("ts") or 0.0)) < 5.0:
+    if (
+        cached is not None
+        and _TODAY_CACHE.get("sig") == today_sig
+        and (now - float(_TODAY_CACHE.get("ts") or 0.0)) < 5.0
+    ):
         return cached
 
-    local_now = dt.datetime.now().astimezone()
     day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-
+    if _TODAY_FILE_CACHE:
+        stale_keys = [k for k, v in _TODAY_FILE_CACHE.items() if v[0] != day_key]
+        for k in stale_keys:
+            _TODAY_FILE_CACHE.pop(k, None)
     today_cost_usd = 0.0
     today_tokens = 0
     today_convs = 0
 
-    if BRAIN_DIR.is_dir():
-        for conv_dir in BRAIN_DIR.iterdir():
-            if not conv_dir.is_dir():
-                continue
-            tx = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-            if not tx.is_file():
-                continue
-            try:
-                if tx.stat().st_mtime < day_start:
-                    continue
-            except Exception:
+    convs = scanned_convs if scanned_convs is not None else _scan_brain_transcripts()
+    for _, tx, mtime, mtime_ns, size in convs:
+        if mtime < day_start:
+            continue
+
+        tx_key = str(tx)
+        if use_bundle_cache:
+            fc = _TODAY_FILE_CACHE.get(tx_key)
+            if (
+                fc is not None
+                and fc[0] == day_key
+                and fc[1] == mtime_ns
+                and fc[2] == size
+                and fc[3] == p_sig
+                and fc[4] == o_sig
+            ):
+                today_cost_usd += fc[5]
+                today_tokens += fc[6]
+                if fc[7]:
+                    today_convs += 1
                 continue
 
-            conv_had_today = False
-            last_known_model = "unknown"
-            for item in read_transcript(tx):
-                t = item.get("type")
-                if t == "PLANNER_RESPONSE":
-                    if item.get("model"):
-                        last_known_model = str(item.get("model"))
-                elif t != "CHECKPOINT":
-                    continue
-                ts = parse_iso_ts(item.get("created_at"))
-                if ts is None or ts < day_start:
-                    continue
-                p_in = int(item.get("input_tokens") or 0)
-                p_cache = int(item.get("cache_read_tokens") or 0)
-                p_out = int(item.get("output_tokens") or 0)
-                if p_in == 0 and p_cache == 0 and p_out == 0:
-                    continue
-                conv_had_today = True
-                p_model = str(item.get("model") or last_known_model or "unknown")
-                p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
-                step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
-                today_cost_usd += step_usd
-                today_tokens += p_in + p_cache + p_out
-            if conv_had_today:
-                today_convs += 1
+        if preloaded_path is not None and preloaded_entries is not None and tx == preloaded_path:
+            tx_entries = preloaded_entries
+        else:
+            tx_entries = read_transcript(tx, cache=False)
+
+        conv_cost_usd = 0.0
+        conv_tokens = 0
+        conv_had_today = False
+        last_known_model = "unknown"
+        for item in tx_entries:
+            t = item.get("type")
+            if t == "PLANNER_RESPONSE":
+                if item.get("model"):
+                    last_known_model = str(item.get("model"))
+            elif t != "CHECKPOINT":
+                continue
+            ts = parse_iso_ts(item.get("created_at"))
+            if ts is None or ts < day_start:
+                continue
+            p_in = int(item.get("input_tokens") or 0)
+            p_cache = int(item.get("cache_read_tokens") or 0)
+            p_out = int(item.get("output_tokens") or 0)
+            if p_in == 0 and p_cache == 0 and p_out == 0:
+                continue
+            conv_had_today = True
+            p_model = str(item.get("model") or last_known_model or "unknown")
+            p_pricing = resolve_model_pricing(p_model, pricing_cfg, online_cfg)
+            step_usd, _ = calc_cost_usd(p_in, p_cache, p_out, p_pricing)
+            conv_cost_usd += step_usd
+            conv_tokens += p_in + p_cache + p_out
+
+        if use_bundle_cache:
+            _TODAY_FILE_CACHE[tx_key] = (
+                day_key, mtime_ns, size, p_sig, o_sig,
+                conv_cost_usd, conv_tokens, conv_had_today,
+            )
+
+        today_cost_usd += conv_cost_usd
+        today_tokens += conv_tokens
+        if conv_had_today:
+            today_convs += 1
 
     result = {
         "todayCostCny": round(today_cost_usd * usd_to_cny, 4),
         "todayTokens": today_tokens,
         "todayConversations": today_convs,
     }
-    _TODAY_CACHE["ts"] = now
-    _TODAY_CACHE["data"] = result
+    if use_bundle_cache:
+        _TODAY_CACHE["ts"] = now
+        _TODAY_CACHE["sig"] = today_sig
+        _TODAY_CACHE["data"] = result
     return result
 
 
 def list_recent_conversations(limit: int | None = None) -> list[tuple[str, Path, float]]:
-    if not BRAIN_DIR.is_dir():
-        return []
-    found: list[tuple[str, Path, float]] = []
-    try:
-        for conv_dir in BRAIN_DIR.iterdir():
-            if not conv_dir.is_dir():
-                continue
-            tx = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-            if tx.is_file():
-                try:
-                    mtime = tx.stat().st_mtime
-                    found.append((conv_dir.name, tx, mtime))
-                except Exception:
-                    continue
-    except Exception:
-        return []
-    found.sort(key=lambda x: x[2], reverse=True)
+    found = [(cid, tx, mtime) for cid, tx, mtime, _, _ in _scan_brain_transcripts()]
     return found[:limit] if limit is not None else found
 
 
@@ -1080,14 +1400,19 @@ def read_conv_db_map() -> dict[str, dict[str, Any]]:
     return result
 
 
-def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
-    pricing_cfg = load_json_safe(PRICING_PATH, {})
-    online_cfg = load_online_pricing()
+def collect_snapshot(
+    conversation_id: str | None = None,
+    *,
+    full_steps: bool = False,
+    steps_limit: int | None = None,
+) -> dict[str, Any]:
+    pricing_cfg, _, _ = _load_pricing_bundle()
+    online_cfg, _, _ = _load_online_bundle()
     maybe_trigger_background_sync(online_cfg)
     usd_to_cny, rate_source = resolve_usd_to_cny(pricing_cfg, online_cfg)
-    recent = list_recent_conversations()
+    scanned = _scan_brain_transcripts()
     db_map = read_conv_db_map()
-    recent.sort(
+    scanned.sort(
         key=lambda x: (
             1 if (db_map.get(x[0]) or {}).get("status") == "CASCADE_RUN_STATUS_RUNNING" else 0,
             x[2],
@@ -1099,7 +1424,7 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     target_id = (conversation_id or "").strip()
     target_path: Path | None = None
 
-    for cid, tx_path, mtime in recent:
+    for cid, tx_path, mtime, mtime_ns, size in scanned:
         if not target_id:
             target_id = cid
         if cid == target_id:
@@ -1107,20 +1432,24 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
         db_title = (db_map.get(cid) or {}).get("title") or ""
         title = db_title or cid[:8]
         if not db_title:
-            try:
-                with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
-                    head = []
-                    for _ in range(5):
-                        ln = fp.readline()
-                        if not ln:
-                            break
-                        try:
-                            head.append(json.loads(ln))
-                        except Exception:
-                            pass
-                    title = extract_title(head, cid)
-            except Exception:
-                pass
+            cached_tx = _TRANSCRIPT_CACHE.get(str(tx_path))
+            if cached_tx is not None and cached_tx[0] == mtime_ns and cached_tx[1] == size:
+                title = extract_title(cached_tx[2][:5], cid)
+            else:
+                try:
+                    with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
+                        head = []
+                        for _ in range(5):
+                            ln = fp.readline()
+                            if not ln:
+                                break
+                            try:
+                                head.append(json.loads(ln))
+                            except Exception:
+                                pass
+                        title = extract_title(head, cid)
+                except Exception:
+                    pass
         conv_list.append({
             "id": cid,
             "title": title,
@@ -1132,7 +1461,6 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
         if candidate.is_file():
             target_path = candidate
 
-    today_totals = collect_today_totals(pricing_cfg, online_cfg, usd_to_cny)
     online_meta = {
         "provider": online_cfg.get("provider") or "",
         "count": int(online_cfg.get("count") or 0),
@@ -1142,6 +1470,7 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     }
 
     if target_path is None:
+        today_totals = collect_today_totals(pricing_cfg, online_cfg, usd_to_cny, scanned_convs=scanned)
         return {
             "empty": True,
             "conversations": conv_list,
@@ -1154,6 +1483,14 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
         }
 
     entries = read_transcript(target_path)
+    today_totals = collect_today_totals(
+        pricing_cfg,
+        online_cfg,
+        usd_to_cny,
+        scanned_convs=scanned,
+        preloaded_path=target_path,
+        preloaded_entries=entries,
+    )
     state_path = BRAIN_DIR / target_id / "scratch" / ".telemetry_state.json"
     state = load_json_safe(state_path, {})
 
@@ -1424,6 +1761,15 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
     total_out_timed = int(state.get("total_output_tok_timed") or 0)
     session_tok_per_s = (total_out_timed / total_model_s) if total_model_s > 0 else 0.0
 
+    rev_steps = recent_steps[::-1]
+    if full_steps:
+        out_steps = rev_steps
+        steps_truncated = False
+    else:
+        lim = max(1, int(steps_limit)) if (steps_limit is not None and steps_limit > 0) else DEFAULT_LITE_STEPS
+        out_steps = rev_steps[:lim]
+        steps_truncated = len(rev_steps) > lim
+
     return {
         "empty": False,
         "conversationId": target_id,
@@ -1477,7 +1823,10 @@ def collect_snapshot(conversation_id: str | None = None) -> dict[str, Any]:
         "refreshIntervalMs": get_refresh_interval_ms(),
         "visibleSections": get_visible_sections(),
         "pageSize": get_page_size(),
-        "recentSteps": recent_steps[::-1],
+        "uiPreferences": get_ui_preferences(),
+        "recentSteps": out_steps,
+        "recentStepsTotal": len(rev_steps),
+        "recentStepsTruncated": steps_truncated,
         "modelBreakdown": model_breakdown,
         "conversations": conv_list,
         "updatedAt": int(now * 1000),
@@ -1516,6 +1865,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "conversationId": {"type": "string"},
+                "fullSteps": {"type": "boolean"},
+                "stepsLimit": {"type": "integer"},
             },
         },
         "_meta": {
@@ -1545,6 +1896,27 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "visibleSections": {"type": "object"},
+                "pageSize": {"type": "integer"},
+            },
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+    {
+        "name": "set_ui_preferences",
+        "title": "保存界面个性化布局与预设",
+        "description": "供用量监控面板持久化预设模板、模块顺序、显隐与信息密度设置。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string"},
+                "moduleOrder": {"type": "array"},
+                "visibleSections": {"type": "object"},
+                "showPriceSub": {"type": "boolean"},
+                "showTokenSplit": {"type": "boolean"},
+                "recordCols": {"type": "string"},
+                "cardStyle": {"type": "string"},
                 "pageSize": {"type": "integer"},
             },
         },
@@ -1687,14 +2059,24 @@ def handle_request(msg: dict[str, Any]) -> None:
             })
             return
         if name == "set_visible_sections":
-            saved = set_visible_sections(args.get("visibleSections"), args.get("pageSize"))
-            saved_ps = get_page_size()
+            saved_prefs = set_ui_preferences(args)
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"visibleSections": saved, "pageSize": saved_ps}, ensure_ascii=True)}],
-                    "structuredContent": {"visibleSections": saved, "pageSize": saved_ps},
+                    "content": [{"type": "text", "text": json.dumps({"visibleSections": saved_prefs["visibleSections"], "pageSize": saved_prefs["pageSize"]}, ensure_ascii=True)}],
+                    "structuredContent": {"visibleSections": saved_prefs["visibleSections"], "pageSize": saved_prefs["pageSize"], "uiPreferences": saved_prefs},
+                },
+            })
+            return
+        if name == "set_ui_preferences":
+            saved_prefs = set_ui_preferences(args)
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(saved_prefs, ensure_ascii=True)}],
+                    "structuredContent": {"uiPreferences": saved_prefs},
                 },
             })
             return
@@ -1721,7 +2103,13 @@ def handle_request(msg: dict[str, Any]) -> None:
             })
             return
         if name in ("open_telemetry", "get_telemetry_snapshot"):
-            snap = collect_snapshot(args.get("conversationId"))
+            raw_limit = args.get("stepsLimit")
+            parsed_limit = int(raw_limit) if isinstance(raw_limit, (int, float)) and raw_limit > 0 else None
+            snap = collect_snapshot(
+                args.get("conversationId"),
+                full_steps=bool(args.get("fullSteps")),
+                steps_limit=parsed_limit,
+            )
             summary = (
                 f"{snap.get('turns', 0)}轮{snap.get('steps', 0)}步 · "
                 f"上下文 {snap.get('ctxUsedTokens', 0)} ({snap.get('ctxPct', 0)}%) · "
