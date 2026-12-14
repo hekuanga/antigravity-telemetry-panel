@@ -1,0 +1,209 @@
+"""Offline standard-library unit tests for telemetry.store.SettingsStore and TelemetryStore."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from telemetry.pricing import PricingCatalog  # noqa: E402
+from telemetry.store import SettingsStore, TelemetryStore, extract_title  # noqa: E402
+
+
+class ExtractTitleTests(unittest.TestCase):
+    def test_extracts_user_request_tag_and_truncates(self) -> None:
+        entries = [
+            {
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "ctx\n<USER_REQUEST>\n  修复 多会话   跳转问题 \n</USER_REQUEST>",
+            }
+        ]
+        self.assertEqual(extract_title(entries, "abcdef123456"), "修复 多会话 跳转问题")
+        self.assertEqual(extract_title([], "abcdef123456"), "abcdef12")
+
+
+class SettingsStoreTests(unittest.TestCase):
+    def test_clamping_legacy_migration_and_cache_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "settings.json"
+            # Pre-seed with legacy top-level visibleSections/pageSize only
+            sp.write_text(
+                json.dumps({"visibleSections": {"hero": True, "today": False}, "pageSize": 25}),
+                encoding="utf-8",
+            )
+            store = SettingsStore(sp)
+            self.assertEqual(store.refresh_interval_ms(), 3000)
+            prefs = store.ui_preferences()
+            self.assertFalse(prefs["visibleSections"]["today"])
+            self.assertEqual(prefs["pageSize"], 25)
+
+            self.assertEqual(store.set_refresh_interval_ms(100), 500)
+            self.assertEqual(store.set_refresh_interval_ms(999999), 60000)
+
+            updated = store.update_ui_preferences({
+                "preset": "custom",
+                "moduleOrder": ["records", "hero"],
+                "showPriceSub": True,
+                "recordCols": "full",
+                "cardStyle": "cards",
+                "pageSize": 2,
+            })
+            self.assertEqual(updated["preset"], "custom")
+            self.assertEqual(updated["moduleOrder"][:2], ["records", "hero"])
+            self.assertEqual(len(updated["moduleOrder"]), 5)
+            self.assertEqual(updated["pageSize"], 4)
+            self.assertTrue(updated["showPriceSub"])
+
+            fields = store.snapshot_fields()
+            self.assertEqual(fields["refreshIntervalMs"], 60000)
+            self.assertEqual(fields["uiPreferences"]["cardStyle"], "cards")
+
+
+class TelemetryStoreTests(unittest.TestCase):
+    def _init_db(self, db_path: Path, rows: list[tuple[Any, ...]]) -> None:
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                last_user_input_time TEXT,
+                last_user_input_step_index INTEGER,
+                nesting_depth INTEGER,
+                parent_conversation_id TEXT
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def test_empty_directory_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = PricingCatalog(root / "pricing.json", root / "online.json")
+            settings = SettingsStore(root / "settings.json")
+            store = TelemetryStore(root, cat, settings)
+            snap = store.collect_snapshot()
+            self.assertTrue(snap["empty"])
+            self.assertEqual(snap["conversations"], [])
+            self.assertEqual(snap["todayTokens"], 0)
+            self.assertEqual(snap["refreshIntervalMs"], 3000)
+
+    def test_ranking_truncation_and_today_cache_recomputes_on_price_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = PricingCatalog(root / "pricing.json", root / "online.json")
+            settings = SettingsStore(root / "settings.json")
+            cat.save_override({
+                "usdToCny": 7.0,
+                "customRate": True,
+                "modelKey": "gemini-test",
+                "inputPerM": 1.0,
+                "cacheReadPerM": 0.1,
+                "outputPerM": 10.0,
+            })
+
+            now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            yesterday_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400 * 2))
+
+            # Prepare 3 conversations: bg running, active user, subagent
+            brain = root / "brain"
+            for cid in ("conv_bg", "conv_main", "conv_sub"):
+                (brain / cid / ".system_generated" / "logs").mkdir(parents=True)
+
+            bg_tx = brain / "conv_bg" / ".system_generated" / "logs" / "transcript.jsonl"
+            bg_tx.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "created_at": yesterday_utc}) + "\n",
+                encoding="utf-8",
+            )
+
+            main_lines = [
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "主会话测试", "created_at": now_utc}),
+            ]
+            # Yesterday step should be excluded from todayTotals
+            main_lines.append(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-test",
+                "input_tokens": 500_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "status": "DONE",
+                "created_at": yesterday_utc,
+            }))
+            # 6 steps today (test truncation limit=4)
+            for s in range(6):
+                main_lines.append(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-test",
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0,
+                    "status": "DONE",
+                    "created_at": now_utc,
+                }))
+            main_tx = brain / "conv_main" / ".system_generated" / "logs" / "transcript.jsonl"
+            main_tx.write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+
+            sub_tx = brain / "conv_sub" / ".system_generated" / "logs" / "transcript.jsonl"
+            sub_tx.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10, "output_tokens": 5, "created_at": now_utc}) + "\n", encoding="utf-8")
+
+            now = time.time()
+            os.utime(main_tx, (now - 30, now - 30))
+            os.utime(bg_tx, (now - 1, now - 1))
+            os.utime(sub_tx, (now, now))
+
+            self._init_db(
+                root / "conversation_summaries.db",
+                [
+                    ("conv_bg", "后台任务", "CASCADE_RUN_STATUS_RUNNING", 1, yesterday_utc, 0, 0, ""),
+                    ("conv_main", "", "CASCADE_RUN_STATUS_IDLE", 0, now_utc, 0, 0, ""),
+                    ("conv_sub", "子代理", "CASCADE_RUN_STATUS_RUNNING", 1, "0001-01-01 00:00:00+00:00", -1, 1, "conv_bg"),
+                ],
+            )
+
+            store = TelemetryStore(root, cat, settings, default_lite_steps=4)
+            snap_lite = store.collect_snapshot()
+            self.assertEqual(snap_lite["conversationId"], "conv_main")
+            self.assertEqual(snap_lite["title"], "主会话测试")
+            self.assertEqual(snap_lite["recentStepsTotal"], 7)
+            self.assertEqual(len(snap_lite["recentSteps"]), 4)
+            self.assertTrue(snap_lite["recentStepsTruncated"])
+            # 6 * 100k = 600k tokens @ $1/1M * 7 = 4.2 CNY today
+            self.assertAlmostEqual(snap_lite["todayCostCny"], 4.2, places=3)
+
+            snap_full = store.collect_snapshot(full_steps=True)
+            self.assertEqual(len(snap_full["recentSteps"]), 7)
+            self.assertFalse(snap_full["recentStepsTruncated"])
+
+            # Updating local price invalidates todayCostCny automatically without clearing private dicts
+            cat.save_override({
+                "usdToCny": 7.0,
+                "customRate": True,
+                "modelKey": "gemini-test",
+                "inputPerM": 2.0,
+                "cacheReadPerM": 0.1,
+                "outputPerM": 10.0,
+            })
+            snap_updated = store.collect_snapshot()
+            self.assertAlmostEqual(snap_updated["todayCostCny"], 8.4, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
