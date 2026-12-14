@@ -1379,8 +1379,8 @@ def read_conv_db_map() -> dict[str, dict[str, Any]]:
     try:
         conn = sqlite3.connect(f"file:{CONV_DB_PATH}?mode=ro", uri=True, timeout=0.5)
         cur = conn.cursor()
-        for cid, title, status, not_idle, last_user_time, last_user_idx in cur.execute(
-            "SELECT conversation_id, title, status, not_fully_idle, last_user_input_time, last_user_input_step_index FROM conversation_summaries"
+        for cid, title, status, not_idle, last_user_time, last_user_idx, nesting_depth, parent_cid in cur.execute(
+            "SELECT conversation_id, title, status, not_fully_idle, last_user_input_time, last_user_input_step_index, nesting_depth, parent_conversation_id FROM conversation_summaries"
         ):
             result[str(cid)] = {
                 "title": str(title or "").strip(),
@@ -1388,6 +1388,8 @@ def read_conv_db_map() -> dict[str, dict[str, Any]]:
                 "not_fully_idle": bool(not_idle),
                 "last_user_input_time": str(last_user_time or ""),
                 "last_user_input_step_index": int(last_user_idx) if last_user_idx is not None else -1,
+                "nesting_depth": int(nesting_depth) if nesting_depth is not None else 0,
+                "parent_conversation_id": str(parent_cid or "").strip(),
             }
     except Exception:
         return {}
@@ -1412,13 +1414,22 @@ def collect_snapshot(
     usd_to_cny, rate_source = resolve_usd_to_cny(pricing_cfg, online_cfg)
     scanned = _scan_brain_transcripts()
     db_map = read_conv_db_map()
-    scanned.sort(
-        key=lambda x: (
-            1 if (db_map.get(x[0]) or {}).get("status") == "CASCADE_RUN_STATUS_RUNNING" else 0,
-            x[2],
-        ),
-        reverse=True,
-    )
+    now_ts = time.time()
+
+    def _auto_follow_rank(item: tuple[str, Path, float, int, int]) -> tuple[int, float, int, float]:
+        cid, _, mtime, _, _ = item
+        meta = db_map.get(cid)
+        if meta is None:
+            return (1, mtime, 1, mtime)
+        is_subagent = int(meta.get("nesting_depth") or 0) > 0 or bool(meta.get("parent_conversation_id"))
+        user_ts = max(0.0, parse_iso_ts(meta.get("last_user_input_time")) or 0.0)
+        is_active_running = (
+            meta.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+            and (now_ts - mtime) < 600.0
+        )
+        return (0 if is_subagent else 1, user_ts, 1 if is_active_running else 0, mtime)
+
+    scanned.sort(key=_auto_follow_rank, reverse=True)
 
     conv_list: list[dict[str, Any]] = []
     target_id = (conversation_id or "").strip()
