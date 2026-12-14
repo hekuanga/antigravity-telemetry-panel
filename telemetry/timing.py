@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 _ISO_SUBSEC_RE = re.compile(r"(\.\d{6})\d+")
@@ -51,6 +51,68 @@ def save_json_safe(path: Path | str, data: Any) -> None:
                 tmp_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+
+class JsonFileCache:
+    """Thread-safe stat-signature + monotonic revision cache for a JSON dict file."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        build_derived: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self._path = Path(path)
+        self._lock = threading.RLock()
+        self._rev = 0
+        self._sig: tuple[int, int, int] | None = None
+        self._data: dict[str, Any] = {}
+        self._build_derived = build_derived
+        self._derived: Any = build_derived({}) if build_derived else None
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def load(self) -> tuple[dict[str, Any], tuple[int, int, int], Any]:
+        with self._lock:
+            sig = file_sig(self._path, self._rev)
+            if sig[0] == 0:
+                if self._sig != sig:
+                    self._sig = sig
+                    self._data = {}
+                    self._derived = self._build_derived({}) if self._build_derived else None
+                return {}, sig, self._derived
+            if self._sig == sig:
+                return self._data, sig, self._derived
+            raw = load_json_safe(self._path, {})
+            data = raw if isinstance(raw, dict) else {}
+            self._sig = sig
+            self._data = data
+            self._derived = self._build_derived(data) if self._build_derived else None
+            return data, sig, self._derived
+
+    def signature(self) -> tuple[int, int, int]:
+        _, sig, _ = self.load()
+        return sig
+
+    def save(self, data: dict[str, Any]) -> tuple[int, int, int]:
+        with self._lock:
+            save_json_safe(self._path, data)
+            self._rev += 1
+            sig = file_sig(self._path, self._rev)
+            self._sig = sig
+            self._data = dict(data)
+            self._derived = self._build_derived(self._data) if self._build_derived else None
+            return sig
+
+    def mutate(self, mutator: Callable[[dict[str, Any]], Any]) -> Any:
+        """Atomically read current disk JSON, run `mutator(cfg)`, persist, and return mutator result."""
+        with self._lock:
+            raw = load_json_safe(self._path, {})
+            cfg = dict(raw) if isinstance(raw, dict) else {}
+            res = mutator(cfg)
+            self.save(cfg)
+            return res
 
 
 def parse_iso_ts(value: str | None) -> float | None:
