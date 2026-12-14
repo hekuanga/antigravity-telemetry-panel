@@ -1,0 +1,903 @@
+export interface StepRow {
+  seq: number;
+  kind?: 'planner' | 'checkpoint';
+  model: string;
+  inTok: number;
+  cacheTok: number;
+  outTok: number;
+  cachePct: number;
+  costCny: number;
+  tierActive?: boolean;
+  tierThreshold?: number;
+  hasTools: boolean;
+  inCurrentTurn: boolean;
+  createdAt: string;
+}
+
+export interface PricingTier {
+  threshold: number;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+}
+
+export interface ProviderOption {
+  id: string;
+  label: string;
+  isOfficial: boolean;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow: number;
+  tiers: PricingTier[];
+}
+
+export interface ModelRow {
+  model: string;
+  steps: number;
+  inTok: number;
+  cacheTok: number;
+  outTok: number;
+  totalTok: number;
+  cachePct: number;
+  costCny: number;
+  costSharePct: number;
+}
+
+export type ModuleId = 'hero' | 'context' | 'session' | 'today' | 'records';
+export type PresetId = 'minimal' | 'balanced' | 'full' | 'custom';
+export type MainTab = 'live' | 'detail' | 'settings';
+
+export interface VisibleSections {
+  hero: boolean;
+  context: boolean;
+  session: boolean;
+  today: boolean;
+  records: boolean;
+}
+
+export interface UiPreferences {
+  preset: PresetId;
+  moduleOrder: ModuleId[];
+  visibleSections: VisibleSections;
+  showPriceSub: boolean;
+  showTokenSplit: boolean;
+  recordCols: 'compact' | 'full';
+  cardStyle: 'seamless' | 'cards';
+  pageSize: number;
+}
+
+export interface ConvOption {
+  id: string;
+  title: string;
+  updatedAt: number;
+}
+
+export interface ActivePricing {
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  baseInputPerM?: number;
+  baseCacheReadPerM?: number;
+  baseOutputPerM?: number;
+  hasTier?: boolean;
+  tierActive?: boolean;
+  tierThreshold?: number;
+  tiers?: PricingTier[];
+  providerName?: string;
+  providerOfficial?: boolean;
+  contextWindow: number;
+  source: 'local' | 'online' | 'default';
+  matchedKey: string;
+  suggestedKey: string;
+}
+
+export interface OnlinePricingMeta {
+  provider: string;
+  count: number;
+  syncedAt: number;
+  usdToCny?: number | null;
+  fxProvider?: string;
+}
+
+export interface Snapshot {
+  empty?: boolean;
+  conversationId?: string;
+  title?: string;
+  model?: string;
+  turns?: number;
+  steps?: number;
+  isRunning?: boolean;
+  turnLatencyS?: number;
+  turnModelS?: number;
+  sessionModelS?: number;
+  turnTokPerS?: number;
+  sessionTokPerS?: number;
+  totalTokens?: number;
+  turnTokens?: number;
+  totalIn?: number;
+  totalCache?: number;
+  totalOut?: number;
+  turnIn?: number;
+  turnCache?: number;
+  turnOut?: number;
+  turnCachePct?: number;
+  sessionCachePct?: number;
+  ctxUsedTokens?: number;
+  ctxWindow?: number;
+  ctxPct?: number;
+  turnCostCny?: number;
+  sessionCostCny?: number;
+  usdToCny?: number;
+  rateSource?: 'custom' | 'online' | 'default';
+  activePricing?: ActivePricing;
+  onlinePricingMeta?: OnlinePricingMeta;
+  todayCostCny?: number;
+  todayTokens?: number;
+  todayConversations?: number;
+  refreshIntervalMs?: number;
+  visibleSections?: Partial<VisibleSections>;
+  pageSize?: number;
+  uiPreferences?: Partial<UiPreferences>;
+  recentSteps?: StepRow[];
+  recentStepsTotal?: number;
+  recentStepsTruncated?: boolean;
+  modelBreakdown?: ModelRow[];
+  conversations?: ConvOption[];
+  updatedAt?: number;
+}
+
+export interface OnlineSyncMatchedModel {
+  matchedKey: string;
+  providerName?: string;
+  providerOfficial?: boolean;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow?: number;
+  tiers?: PricingTier[];
+  providers?: ProviderOption[];
+}
+
+export interface OnlineSyncResultPayload {
+  ok?: boolean;
+  provider?: string;
+  count?: number;
+  usdToCny?: number | null;
+  matchedModel?: OnlineSyncMatchedModel | null;
+  error?: string;
+}
+
+export interface PricingDraftState {
+  modelKey: string;
+  inputPerM: string;
+  cacheReadPerM: string;
+  outputPerM: string;
+  ctxK: string;
+  usdToCny: string;
+  syncedDraftRate: number | null;
+  providers: ProviderOption[];
+  selectedProviderId: string;
+  tiers: PricingTier[];
+  providerName: string;
+  providerOfficial: boolean;
+  dirty: boolean;
+  errorMsg: string;
+  statusMsg: string;
+  syncingOnline: boolean;
+  providerMenuOpen: boolean;
+}
+
+export interface SavePricingPayload {
+  modelKey: string;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow?: number;
+  usdToCny: number;
+  customRate: boolean;
+  providerName: string;
+  providerOfficial: boolean;
+  tiers: PricingTier[];
+}
+
+export interface StepsViewModel {
+  filteredSteps: StepRow[];
+  pageSteps: StepRow[];
+  fullTotal: number;
+  displayCount: number;
+  pageSize: number;
+  totalPages: number;
+  currentPage: number;
+  loadingMissingPage: boolean;
+}
+
+export const MODULE_META: Record<ModuleId, { title: string; desc: string }> = {
+  hero: { title: '本次任务指标', desc: '费用、速率、命中与实时计时' },
+  context: { title: '上下文占用', desc: '当前对话上下文窗口进度' },
+  session: { title: '当前会话累计', desc: '轮次、总费用、总 Token 与均速' },
+  today: { title: '今日全部会话', desc: '今日跨会话总花费与 Token' },
+  records: { title: '近期动态列表', desc: '最新调用流水与快捷跳转' },
+};
+
+export const ALL_MODULES: ModuleId[] = ['hero', 'context', 'session', 'today', 'records'];
+
+export const PRESET_DEFS: Record<'minimal' | 'balanced' | 'full', Omit<UiPreferences, 'pageSize'>> = {
+  minimal: {
+    preset: 'minimal',
+    moduleOrder: ['hero', 'context', 'session', 'today', 'records'],
+    visibleSections: { hero: true, context: true, session: false, today: false, records: false },
+    showPriceSub: false,
+    showTokenSplit: false,
+    recordCols: 'compact',
+    cardStyle: 'seamless',
+  },
+  balanced: {
+    preset: 'balanced',
+    moduleOrder: ['hero', 'context', 'session', 'today', 'records'],
+    visibleSections: { hero: true, context: true, session: true, today: true, records: true },
+    showPriceSub: false,
+    showTokenSplit: false,
+    recordCols: 'compact',
+    cardStyle: 'seamless',
+  },
+  full: {
+    preset: 'full',
+    moduleOrder: ['hero', 'context', 'session', 'today', 'records'],
+    visibleSections: { hero: true, context: true, session: true, today: true, records: true },
+    showPriceSub: true,
+    showTokenSplit: true,
+    recordCols: 'full',
+    cardStyle: 'cards',
+  },
+};
+
+export const MIN_INTERVAL_S = 0.5;
+export const MAX_INTERVAL_S = 60;
+export const FALLBACK_TARGET_H = 740;
+export const LITE_STEPS_LIMIT = 20;
+
+export function fmtTok(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 100_000) return `${(n / 1_000).toFixed(0)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+export function fmtCny(v: number): string {
+  if (v < 0.01) return `¥${v.toFixed(4)}`;
+  if (v < 1) return `¥${v.toFixed(3)}`;
+  return `¥${v.toFixed(2)}`;
+}
+
+export function fmtDur(s: number): string {
+  if (!s || s <= 0) return '--';
+  const totalTenths = Math.round(s * 10);
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const totalSec = Math.round(s);
+  const m = Math.floor(totalSec / 60);
+  const r = totalSec % 60;
+  return `${m}m${r}s`;
+}
+
+export function fmtLiveDur(s: number): string {
+  const totalTenths = Math.round(Math.max(0, s) * 10);
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const m = Math.floor(totalTenths / 600);
+  const remTenths = totalTenths % 600;
+  const sec = remTenths / 10;
+  const secStr = sec < 10 ? `0${sec.toFixed(1)}` : sec.toFixed(1);
+  return `${m}m${secStr}s`;
+}
+
+export function esc(str: string): string {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function fmtIntervalSec(ms: number): string {
+  const s = ms / 1000;
+  return Number.isInteger(s) ? String(s) : s.toFixed(1);
+}
+
+export function fmtNum(n: number): string {
+  return Math.round(n).toLocaleString();
+}
+
+export function fmtUsdShort(v: number): string {
+  if (v === 0) return '0';
+  if (v < 0.1) return Number(v.toFixed(3)).toString();
+  if (v < 10) return Number(v.toFixed(2)).toString();
+  return Number(v.toFixed(1)).toString();
+}
+
+export function sourceLabel(src?: string): string {
+  if (src === 'local') return '本地价';
+  if (src === 'online') return '在线价';
+  return '默认价';
+}
+
+export function rateSourceLabel(src?: string): string {
+  if (src === 'custom') return '自定义';
+  if (src === 'online') return '实时同步';
+  return '默认';
+}
+
+export function fmtStepTime(iso: string): string {
+  if (!iso) return '--:--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--:--';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+export function fmtStepFullTime(iso: string): string {
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--';
+  return d.toLocaleString([], {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+export function normalizePrefs(
+  raw?: Partial<UiPreferences> | null,
+  legacyVis?: Partial<VisibleSections>,
+  legacyPs?: number,
+): UiPreferences {
+  const base = PRESET_DEFS.balanced;
+  const order: ModuleId[] = [];
+  if (Array.isArray(raw?.moduleOrder)) {
+    for (const item of raw.moduleOrder) {
+      if (ALL_MODULES.includes(item as ModuleId) && !order.includes(item as ModuleId)) {
+        order.push(item as ModuleId);
+      }
+    }
+  }
+  for (const m of ALL_MODULES) {
+    if (!order.includes(m)) order.push(m);
+  }
+  const visRaw = raw?.visibleSections || legacyVis || {};
+  const visibleSections: VisibleSections = {
+    hero: visRaw.hero ?? true,
+    context: visRaw.context ?? true,
+    session: visRaw.session ?? true,
+    today: visRaw.today ?? true,
+    records: visRaw.records ?? true,
+  };
+  const presetRaw = raw?.preset;
+  const preset: PresetId =
+    presetRaw === 'minimal' || presetRaw === 'balanced' || presetRaw === 'full' || presetRaw === 'custom'
+      ? presetRaw
+      : 'balanced';
+  const psRaw = typeof raw?.pageSize === 'number' ? raw.pageSize : typeof legacyPs === 'number' ? legacyPs : 0;
+  const pageSize = psRaw <= 0 ? 0 : Math.max(4, Math.min(50, Math.round(psRaw)));
+  return {
+    preset,
+    moduleOrder: order,
+    visibleSections,
+    showPriceSub: typeof raw?.showPriceSub === 'boolean' ? raw.showPriceSub : base.showPriceSub,
+    showTokenSplit: typeof raw?.showTokenSplit === 'boolean' ? raw.showTokenSplit : base.showTokenSplit,
+    recordCols: raw?.recordCols === 'full' || raw?.recordCols === 'compact' ? raw.recordCols : base.recordCols,
+    cardStyle: raw?.cardStyle === 'cards' || raw?.cardStyle === 'seamless' ? raw.cardStyle : base.cardStyle,
+    pageSize,
+  };
+}
+
+export function computePageRows(params: {
+  targetHeightPx: number;
+  wrapTopPx: number;
+  headH: number;
+  theadH: number;
+  pagerH: number;
+  rowH: number;
+  hasHostMaxHeight: boolean;
+  isDetail: boolean;
+}): number {
+  const bottomPad = params.hasHostMaxHeight ? 14 : 12;
+  const avail = params.targetHeightPx - params.wrapTopPx - params.headH - params.theadH - params.pagerH - bottomPad;
+  const minRows = params.isDetail ? 8 : 4;
+  return Math.max(minRows, Math.min(35, Math.floor(avail / params.rowH)));
+}
+
+function defaultNowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function emptyPricingDraft(): PricingDraftState {
+  return {
+    modelKey: '',
+    inputPerM: '',
+    cacheReadPerM: '',
+    outputPerM: '',
+    ctxK: '',
+    usdToCny: '7.25',
+    syncedDraftRate: null,
+    providers: [],
+    selectedProviderId: '',
+    tiers: [],
+    providerName: '',
+    providerOfficial: false,
+    dirty: false,
+    errorMsg: '',
+    statusMsg: '',
+    syncingOnline: false,
+    providerMenuOpen: false,
+  };
+}
+
+export class PanelStore {
+  selectedConvId = '';
+  userChoseConvMode = false;
+  autoLockedConv = false;
+  autoRefresh = true;
+  refreshIntervalMs = 3000;
+  intervalSynced = false;
+
+  liveTimerActive = false;
+  liveAnchorElapsedS = 0;
+  liveAnchorPerfMs = 0;
+  liveConvId = '';
+
+  latestSnap: Snapshot | null = null;
+  lastConvSig = '';
+  activeTab: MainTab = 'live';
+  detailTab: 'steps' | 'models' = 'steps';
+  onlyCurrentTurn = false;
+  recordsPage = 1;
+  lastRenderedConvId = '';
+  activeTipKey = '';
+
+  prefsSynced = false;
+  uiPrefs: UiPreferences = {
+    ...PRESET_DEFS.balanced,
+    visibleSections: { ...PRESET_DEFS.balanced.visibleSections },
+    moduleOrder: [...PRESET_DEFS.balanced.moduleOrder],
+    pageSize: 0,
+  };
+
+  hostMaxHeightPx: number | null = null;
+  lastRowH = 26;
+  dynamicLiveRows = 7;
+  dynamicDetailRows = 16;
+
+  pricingDraft: PricingDraftState = emptyPricingDraft();
+
+  getEffectivePageSize(): number {
+    if (this.uiPrefs.pageSize > 0) return this.uiPrefs.pageSize;
+    return this.activeTab === 'detail' ? this.dynamicDetailRows : this.dynamicLiveRows;
+  }
+
+  needsFullSteps(snap: Snapshot | null = this.latestSnap): boolean {
+    if (this.activeTab === 'detail' || this.onlyCurrentTurn || this.recordsPage > 1) return true;
+    const effSize = this.getEffectivePageSize();
+    if (effSize > LITE_STEPS_LIMIT) return true;
+    if (snap?.recentStepsTruncated && effSize > (snap.recentSteps?.length ?? 0)) return true;
+    return false;
+  }
+
+  getDisplayLiveS(baseElapsedS: number, convId: string, nowPerfMs: number = defaultNowMs()): number {
+    const safeBase = Math.max(0, baseElapsedS);
+    if (this.liveTimerActive && this.liveConvId === convId) {
+      const current = this.liveAnchorElapsedS + (nowPerfMs - this.liveAnchorPerfMs) / 1000;
+      if (current > safeBase && current - safeBase < 2.0) {
+        return current;
+      }
+    }
+    return safeBase;
+  }
+
+  getCurrentLiveElapsedS(nowPerfMs: number = defaultNowMs()): number {
+    return this.liveAnchorElapsedS + (nowPerfMs - this.liveAnchorPerfMs) / 1000;
+  }
+
+  syncLiveAnchor(
+    isRunning: boolean,
+    baseElapsedS: number,
+    convId: string,
+    nowPerfMs: number = defaultNowMs(),
+  ): boolean {
+    if (!isRunning || !this.autoRefresh) {
+      const wasActive = this.liveTimerActive;
+      this.liveTimerActive = false;
+      if (!isRunning) this.liveConvId = '';
+      return wasActive !== this.liveTimerActive;
+    }
+    const safeBase = Math.max(0, baseElapsedS);
+    const current = this.liveAnchorElapsedS + (nowPerfMs - this.liveAnchorPerfMs) / 1000;
+    const keepMonotonic =
+      this.liveTimerActive && this.liveConvId === convId && current > safeBase && current - safeBase < 2.0;
+    if (!keepMonotonic) {
+      this.liveAnchorElapsedS = safeBase;
+      this.liveAnchorPerfMs = nowPerfMs;
+      this.liveConvId = convId;
+    }
+    const changed = !this.liveTimerActive;
+    this.liveTimerActive = true;
+    return changed;
+  }
+
+  maybeAutoLockConversation(snap: Snapshot | null, isSessionBoundSurface: boolean): boolean {
+    if (!snap || snap.empty || !snap.conversationId) return false;
+    if (this.userChoseConvMode || this.selectedConvId) return false;
+    if (!isSessionBoundSurface) return false;
+    this.selectedConvId = snap.conversationId;
+    this.autoLockedConv = true;
+    this.lastConvSig = '';
+    return true;
+  }
+
+  onSnapshot(
+    snap: Snapshot | null,
+    isSessionBoundSurface: boolean,
+    nowPerfMs: number = defaultNowMs(),
+  ): { pollingChanged: boolean } {
+    this.latestSnap = snap;
+    this.maybeAutoLockConversation(snap, isSessionBoundSurface);
+
+    let pollingChanged = false;
+    if (snap && typeof snap.refreshIntervalMs === 'number' && !this.intervalSynced) {
+      this.intervalSynced = true;
+      const clamped = Math.max(MIN_INTERVAL_S * 1000, Math.min(MAX_INTERVAL_S * 1000, snap.refreshIntervalMs));
+      if (clamped !== this.refreshIntervalMs) {
+        this.refreshIntervalMs = clamped;
+        pollingChanged = true;
+      }
+    }
+
+    if (snap && !this.prefsSynced && (snap.uiPreferences || snap.visibleSections)) {
+      this.prefsSynced = true;
+      this.uiPrefs = normalizePrefs(snap.uiPreferences, snap.visibleSections, snap.pageSize);
+    }
+
+    if (snap && snap.conversationId && snap.conversationId !== this.lastRenderedConvId) {
+      this.lastRenderedConvId = snap.conversationId;
+      this.recordsPage = 1;
+    }
+
+    if (snap && !snap.empty) {
+      this.clampRecordsPage(snap);
+      this.syncLiveAnchor(Boolean(snap.isRunning), snap.turnLatencyS ?? 0, snap.conversationId || '', nowPerfMs);
+    } else {
+      this.syncLiveAnchor(false, 0, '', nowPerfMs);
+    }
+
+    return { pollingChanged };
+  }
+
+  private clampRecordsPage(snap: Snapshot): void {
+    const view = this.computeStepsView(snap, this.recordsPage);
+    this.recordsPage = view.currentPage;
+  }
+
+  private computeStepsView(snap: Snapshot, requestedPage: number): StepsViewModel {
+    const allSteps = snap.recentSteps || [];
+    const filteredSteps = this.onlyCurrentTurn ? allSteps.filter((st) => st.inCurrentTurn) : allSteps;
+    const fullTotal = snap.recentStepsTotal ?? snap.steps ?? allSteps.length;
+    const displayCount = !this.onlyCurrentTurn && snap.recentStepsTruncated ? fullTotal : filteredSteps.length;
+    const pageSize = this.getEffectivePageSize();
+    const totalPages = Math.max(1, Math.ceil(displayCount / pageSize));
+    const currentPage = Math.max(1, Math.min(totalPages, requestedPage));
+    const pageStart = (currentPage - 1) * pageSize;
+    const pageSteps = filteredSteps.slice(pageStart, pageStart + pageSize);
+    const loadingMissingPage = Boolean(
+      snap.recentStepsTruncated &&
+        (pageStart >= filteredSteps.length || (this.onlyCurrentTurn && filteredSteps.length === allSteps.length)),
+    );
+    return {
+      filteredSteps,
+      pageSteps,
+      fullTotal,
+      displayCount,
+      pageSize,
+      totalPages,
+      currentPage,
+      loadingMissingPage,
+    };
+  }
+
+  getStepsView(snap: Snapshot | null = this.latestSnap): StepsViewModel {
+    if (!snap) {
+      return {
+        filteredSteps: [],
+        pageSteps: [],
+        fullTotal: 0,
+        displayCount: 0,
+        pageSize: this.getEffectivePageSize(),
+        totalPages: 1,
+        currentPage: 1,
+        loadingMissingPage: false,
+      };
+    }
+    return this.computeStepsView(snap, this.recordsPage);
+  }
+
+  setMainTab(tab: MainTab): boolean {
+    if (this.activeTab === tab) return false;
+    this.pricingDraft.providerMenuOpen = false;
+    this.activeTipKey = '';
+    this.activeTab = tab;
+    if (tab === 'settings' && !this.pricingDraft.dirty) {
+      this.populatePricingDraft(this.latestSnap);
+    }
+    return true;
+  }
+
+  selectConversation(cid: string, fromToolInput = false): void {
+    this.selectedConvId = cid;
+    this.userChoseConvMode = true;
+    this.autoLockedConv = false;
+    this.lastConvSig = '';
+    this.recordsPage = 1;
+    if (fromToolInput) {
+      this.liveConvId = '';
+    }
+  }
+
+  toggleAutoRefresh(): void {
+    this.autoRefresh = !this.autoRefresh;
+    if (this.latestSnap && !this.latestSnap.empty) {
+      this.syncLiveAnchor(
+        Boolean(this.latestSnap.isRunning),
+        this.latestSnap.turnLatencyS ?? 0,
+        this.latestSnap.conversationId || '',
+      );
+    } else {
+      this.syncLiveAnchor(false, 0, '');
+    }
+  }
+
+  setRefreshInterval(rawVal: string): number {
+    const parsed = Number(rawVal);
+    const clampedSec = Number.isFinite(parsed)
+      ? Math.max(MIN_INTERVAL_S, Math.min(MAX_INTERVAL_S, Math.round(parsed * 10) / 10))
+      : this.refreshIntervalMs / 1000;
+    this.refreshIntervalMs = Math.round(clampedSec * 1000);
+    this.intervalSynced = true;
+    return this.refreshIntervalMs;
+  }
+
+  applyPreset(pid: 'minimal' | 'balanced' | 'full'): void {
+    const def = PRESET_DEFS[pid];
+    this.uiPrefs = {
+      ...this.uiPrefs,
+      preset: def.preset,
+      moduleOrder: [...def.moduleOrder],
+      visibleSections: { ...def.visibleSections },
+      showPriceSub: def.showPriceSub,
+      showTokenSplit: def.showTokenSplit,
+      recordCols: def.recordCols,
+      cardStyle: def.cardStyle,
+    };
+    this.prefsSynced = true;
+  }
+
+  toggleModuleVisible(mod: ModuleId, checked: boolean): boolean {
+    if (!(mod in this.uiPrefs.visibleSections)) return false;
+    this.uiPrefs = {
+      ...this.uiPrefs,
+      preset: 'custom',
+      visibleSections: { ...this.uiPrefs.visibleSections, [mod]: checked },
+    };
+    this.prefsSynced = true;
+    return true;
+  }
+
+  moveModule(mod: ModuleId, dir: number): boolean {
+    const idx = this.uiPrefs.moduleOrder.indexOf(mod);
+    const nextIdx = idx + dir;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= this.uiPrefs.moduleOrder.length) return false;
+    const nextOrder = [...this.uiPrefs.moduleOrder];
+    [nextOrder[idx], nextOrder[nextIdx]] = [nextOrder[nextIdx], nextOrder[idx]];
+    this.uiPrefs = { ...this.uiPrefs, preset: 'custom', moduleOrder: nextOrder };
+    this.prefsSynced = true;
+    return true;
+  }
+
+  setDensityOption(key: 'showPriceSub' | 'showTokenSplit' | 'recordCols' | 'cardStyle', value: boolean): void {
+    const next = { ...this.uiPrefs, preset: 'custom' as PresetId };
+    if (key === 'showPriceSub') next.showPriceSub = value;
+    else if (key === 'showTokenSplit') next.showTokenSplit = value;
+    else if (key === 'recordCols') next.recordCols = value ? 'full' : 'compact';
+    else next.cardStyle = value ? 'cards' : 'seamless';
+    this.uiPrefs = next;
+    this.prefsSynced = true;
+  }
+
+  setPageSizePref(nextVal: number): { needsFullFetch: boolean } {
+    this.uiPrefs = {
+      ...this.uiPrefs,
+      pageSize: nextVal <= 0 ? 0 : Math.max(4, Math.min(50, Math.round(nextVal))),
+    };
+    this.prefsSynced = true;
+    this.recordsPage = 1;
+    const needsFullFetch = Boolean(
+      this.latestSnap?.recentStepsTruncated && this.uiPrefs.pageSize > (this.latestSnap.recentSteps?.length ?? 0),
+    );
+    return { needsFullFetch };
+  }
+
+  updateDynamicRows(fit: number, isDetail: boolean): boolean {
+    if (isDetail) {
+      if (fit === this.dynamicDetailRows) return false;
+      this.dynamicDetailRows = fit;
+      return true;
+    }
+    if (fit === this.dynamicLiveRows) return false;
+    this.dynamicLiveRows = fit;
+    return true;
+  }
+
+  toggleOnlyCurrentTurn(): { needsFullFetch: boolean } {
+    this.onlyCurrentTurn = !this.onlyCurrentTurn;
+    this.recordsPage = 1;
+    return {
+      needsFullFetch: Boolean(this.onlyCurrentTurn && this.latestSnap?.recentStepsTruncated),
+    };
+  }
+
+  setPage(nextPage: number): { needsFullFetch: boolean } {
+    const maxP = this.latestSnap ? this.computeStepsView(this.latestSnap, 1).totalPages : Math.max(1, nextPage);
+    this.recordsPage = Math.max(1, Math.min(maxP, Math.round(nextPage)));
+    return {
+      needsFullFetch: Boolean(this.recordsPage > 1 && this.latestSnap?.recentStepsTruncated),
+    };
+  }
+
+  populatePricingDraft(snap: Snapshot | null = this.latestSnap): void {
+    if (!snap) return;
+    const ap = snap.activePricing;
+    const winVal = ap?.contextWindow ?? snap.ctxWindow ?? 0;
+    this.pricingDraft = {
+      ...emptyPricingDraft(),
+      modelKey: ap ? (ap.source === 'local' ? ap.matchedKey : ap.suggestedKey) : '',
+      inputPerM: ap ? String(ap.baseInputPerM ?? ap.inputPerM) : '',
+      cacheReadPerM: ap ? String(ap.baseCacheReadPerM ?? ap.cacheReadPerM) : '',
+      outputPerM: ap ? String(ap.baseOutputPerM ?? ap.outputPerM) : '',
+      ctxK: winVal > 0 ? String(Math.round(winVal / 1000)) : '',
+      usdToCny: String(snap.usdToCny ?? 7.25),
+      tiers: ap?.tiers ? [...ap.tiers] : [],
+      providerName: ap?.providerName || '',
+      providerOfficial: Boolean(ap?.providerOfficial),
+      statusMsg: this.pricingDraft.statusMsg,
+      syncingOnline: this.pricingDraft.syncingOnline,
+    };
+  }
+
+  updatePricingDraftField(
+    field: 'modelKey' | 'inputPerM' | 'cacheReadPerM' | 'outputPerM' | 'ctxK' | 'usdToCny',
+    value: string,
+  ): void {
+    this.pricingDraft[field] = value;
+    this.pricingDraft.dirty = true;
+    this.pricingDraft.errorMsg = '';
+    if (field === 'usdToCny') {
+      this.pricingDraft.syncedDraftRate = null;
+    }
+  }
+
+  applyProviderOption(optId: string): ProviderOption | null {
+    const opt = this.pricingDraft.providers.find((p) => p.id === optId);
+    if (!opt) return null;
+    this.pricingDraft.selectedProviderId = opt.id;
+    this.pricingDraft.providerName = opt.label;
+    this.pricingDraft.providerOfficial = Boolean(opt.isOfficial);
+    this.pricingDraft.tiers = opt.tiers ? [...opt.tiers] : [];
+    this.pricingDraft.inputPerM = String(opt.inputPerM);
+    this.pricingDraft.cacheReadPerM = String(opt.cacheReadPerM);
+    this.pricingDraft.outputPerM = String(opt.outputPerM);
+    if (opt.contextWindow) {
+      this.pricingDraft.ctxK = String(Math.round(opt.contextWindow / 1000));
+    }
+    this.pricingDraft.dirty = true;
+    this.pricingDraft.errorMsg = '';
+    this.pricingDraft.providerMenuOpen = false;
+    return opt;
+  }
+
+  applyOnlineSyncResult(sc: OnlineSyncResultPayload, queryKey: string): void {
+    if (!sc.ok) {
+      this.pricingDraft.errorMsg = `同步失败：${sc.error || '网络不可用，保留当前本地配置'}`;
+      this.pricingDraft.statusMsg = '';
+      return;
+    }
+
+    const parts: string[] = [];
+    if (sc.matchedModel) {
+      this.pricingDraft.providers = sc.matchedModel.providers || [];
+      if (this.pricingDraft.providers.length > 0) {
+        this.applyProviderOption(this.pricingDraft.providers[0].id);
+      } else {
+        this.pricingDraft.selectedProviderId = '';
+        this.pricingDraft.inputPerM = String(sc.matchedModel.inputPerM);
+        this.pricingDraft.cacheReadPerM = String(sc.matchedModel.cacheReadPerM);
+        this.pricingDraft.outputPerM = String(sc.matchedModel.outputPerM);
+        if (sc.matchedModel.contextWindow) {
+          this.pricingDraft.ctxK = String(Math.round(sc.matchedModel.contextWindow / 1000));
+        }
+        this.pricingDraft.tiers = sc.matchedModel.tiers || [];
+        this.pricingDraft.providerName = sc.matchedModel.providerName || '';
+        this.pricingDraft.providerOfficial = Boolean(sc.matchedModel.providerOfficial);
+        this.pricingDraft.dirty = true;
+      }
+      const tierNote =
+        this.pricingDraft.tiers.length > 0
+          ? ` · 阶梯 ${this.pricingDraft.tiers.map((t) => `>${fmtTok(t.threshold)}`).join('/')}`
+          : '';
+      const provNote = this.pricingDraft.providerName ? ` · ${this.pricingDraft.providerName}` : '';
+      parts.push(`已预填 ${sc.matchedModel.matchedKey}${provNote}${tierNote}`);
+    } else {
+      this.pricingDraft.providers = [];
+      this.pricingDraft.selectedProviderId = '';
+      this.pricingDraft.providerMenuOpen = false;
+      parts.push(`在线库暂未收录 ${queryKey || '当前模型'}（保留原单价）`);
+    }
+
+    if (typeof sc.usdToCny === 'number' && sc.usdToCny > 0) {
+      this.pricingDraft.usdToCny = String(sc.usdToCny);
+      this.pricingDraft.syncedDraftRate = sc.usdToCny;
+      this.pricingDraft.dirty = true;
+      parts.push(`实时汇率 ¥${sc.usdToCny}`);
+    }
+
+    this.pricingDraft.statusMsg = `同步成功（${sc.count ?? 0} 模型）：${parts.join('，')}。点「保存并重算」生效，或点「撤销」放弃`;
+  }
+
+  validateAndBuildSavePricingPayload():
+    | { ok: true; payload: SavePricingPayload }
+    | { ok: false; error: string } {
+    const modelKey = this.pricingDraft.modelKey.trim();
+    const inputPerM = Number(this.pricingDraft.inputPerM);
+    const cacheReadPerM = Number(this.pricingDraft.cacheReadPerM);
+    const outputPerM = Number(this.pricingDraft.outputPerM);
+    const ctxK = Number(this.pricingDraft.ctxK);
+    const usdToCny = Number(this.pricingDraft.usdToCny);
+
+    if (!modelKey) {
+      this.pricingDraft.errorMsg = '请输入匹配前缀或模型名';
+      return { ok: false, error: this.pricingDraft.errorMsg };
+    }
+    if (
+      !Number.isFinite(inputPerM) ||
+      inputPerM < 0 ||
+      !Number.isFinite(cacheReadPerM) ||
+      cacheReadPerM < 0 ||
+      !Number.isFinite(outputPerM) ||
+      outputPerM < 0
+    ) {
+      this.pricingDraft.errorMsg = '输入 / 缓存 / 输出单价必须为非负数字';
+      return { ok: false, error: this.pricingDraft.errorMsg };
+    }
+    if (!Number.isFinite(usdToCny) || usdToCny <= 0) {
+      this.pricingDraft.errorMsg = '汇率必须大于 0';
+      return { ok: false, error: this.pricingDraft.errorMsg };
+    }
+
+    this.pricingDraft.errorMsg = '';
+    const isSyncedRate =
+      this.pricingDraft.syncedDraftRate !== null &&
+      Math.abs(usdToCny - this.pricingDraft.syncedDraftRate) < 0.0005;
+    return {
+      ok: true,
+      payload: {
+        modelKey,
+        inputPerM,
+        cacheReadPerM,
+        outputPerM,
+        contextWindow: Number.isFinite(ctxK) && ctxK >= 1 ? Math.round(ctxK * 1000) : undefined,
+        usdToCny,
+        customRate: !isSyncedRate,
+        providerName: this.pricingDraft.providerName,
+        providerOfficial: this.pricingDraft.providerOfficial,
+        tiers: this.pricingDraft.tiers,
+      },
+    };
+  }
+}

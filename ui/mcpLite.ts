@@ -48,6 +48,7 @@ export class App {
   ontoolinput?: (input: ToolInputNotification) => void;
   ontoolresult?: (result: ToolCallResult) => void;
   onhostcontextchanged?: (ctx: Partial<HostContext>) => void;
+  onteardown?: () => void;
 
   private hostContext: HostContext | undefined;
   private hostCapabilities: Record<string, unknown> | undefined;
@@ -55,6 +56,7 @@ export class App {
   private pending = new Map<number | string, PendingReq>();
   private stopResize: (() => void) | null = null;
   private listening = false;
+  private destroyed = false;
 
   constructor(
     private readonly appInfo: { name: string; version: string },
@@ -99,8 +101,15 @@ export class App {
     const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
 
     if (id !== undefined) {
-      if (method === 'ping' || method === 'ui/resource-teardown') {
+      if (method === 'ping') {
         this.post({ jsonrpc: '2.0', id, result: {} });
+      } else if (method === 'ui/resource-teardown') {
+        try {
+          this.onteardown?.();
+        } finally {
+          this.destroy();
+          this.post({ jsonrpc: '2.0', id, result: {} });
+        }
       } else {
         this.post({
           jsonrpc: '2.0',
@@ -173,7 +182,27 @@ export class App {
     return () => ro.disconnect();
   }
 
+  destroy(): void {
+    this.destroyed = true;
+    if (this.stopResize) {
+      this.stopResize();
+      this.stopResize = null;
+    }
+    if (this.listening) {
+      window.removeEventListener('message', this.handleMessage);
+      this.listening = false;
+    }
+    for (const entry of this.pending.values()) {
+      if (entry.timer !== null) window.clearTimeout(entry.timer);
+      entry.reject(new Error('App destroyed'));
+    }
+    this.pending.clear();
+  }
+
   async connect(): Promise<void> {
+    if (this.destroyed) {
+      throw new Error('App already destroyed');
+    }
     if (!this.listening) {
       this.listening = true;
       window.addEventListener('message', this.handleMessage);
