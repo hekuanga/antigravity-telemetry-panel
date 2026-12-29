@@ -155,12 +155,30 @@ class HookLifecycleAndMetricsTests(unittest.TestCase):
                     "transcriptPath": str(tx),
                     "invocationNum": 0,
                 },
+                active_conv_path=root / ".active_conv.json",
                 now=u_ts + 0.5,
             )
             state_path = conv_dir / "scratch" / ".telemetry_state.json"
             state = timing.load_json_safe(state_path, {})
             self.assertTrue(state["in_flight"])
             self.assertEqual(state["last_user_step_idx"], 5)
+            active_hint = timing.load_json_safe(root / ".active_conv.json", {})
+            self.assertEqual(active_hint.get("conversationId"), "conv1")
+
+            # Subagent without USER_EXPLICIT must not overwrite .active_conv.json
+            sub_tx = root / "sub_tx.jsonl"
+            sub_tx.write_text(json.dumps({"type": "SYSTEM_MESSAGE", "step_index": 0}) + "\n", encoding="utf-8")
+            timing.handle_pre_invocation(
+                {
+                    "conversationId": "sub_conv",
+                    "artifactDirectoryPath": str(root / "sub_conv"),
+                    "transcriptPath": str(sub_tx),
+                    "invocationNum": 0,
+                },
+                active_conv_path=root / ".active_conv.json",
+                now=u_ts + 0.8,
+            )
+            self.assertEqual(timing.load_json_safe(root / ".active_conv.json", {}).get("conversationId"), "conv1")
 
             # Planner calls a tool -> turn not finished yet
             entries = timing.read_transcript(tx, cache=False)

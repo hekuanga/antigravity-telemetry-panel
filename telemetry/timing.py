@@ -275,6 +275,7 @@ def handle_pre_invocation(
     payload: dict[str, Any],
     *,
     fallback_dir: Path | None = None,
+    active_conv_path: Path | str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Update `.telemetry_state.json` on `PreInvocation`, starting a turn only on new `USER_EXPLICIT` steps."""
@@ -308,6 +309,19 @@ def handle_pre_invocation(
     state["in_flight"] = True
     state["last_hook_ts"] = ts_now
     save_json_safe(state_path, state)
+
+    # Broadcast instant user-active conversation marker for auto-follow (only for explicit user turns, never subagents).
+    if active_conv_path is not None and conv_id and conv_id != "default" and last_user_idx is not None and is_new_user_turn:
+        user_ts = last_user_ts if (last_user_ts and last_user_ts <= ts_now) else ts_now
+        save_json_safe(
+            active_conv_path,
+            {
+                "conversationId": conv_id,
+                "userStepIdx": last_user_idx,
+                "userTs": max(user_ts, ts_now),
+                "updatedAt": ts_now,
+            },
+        )
     return {}
 
 

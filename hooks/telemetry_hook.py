@@ -30,7 +30,11 @@ def main() -> None:
 
     event = payload.get("hookEventName") or ""
     if event == "PreInvocation":
-        result = handle_pre_invocation(payload, fallback_dir=HOOK_DIR)
+        result = handle_pre_invocation(
+            payload,
+            fallback_dir=HOOK_DIR,
+            active_conv_path=PLUGIN_ROOT / ".active_conv.json",
+        )
     elif event == "PostInvocation":
         result = handle_post_invocation(payload, fallback_dir=HOOK_DIR)
     else:

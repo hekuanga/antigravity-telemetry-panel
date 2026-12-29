@@ -5,6 +5,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .state_*.json
+.active_conv.json
 settings.json
 online_prices.json
 pricing.local.json
