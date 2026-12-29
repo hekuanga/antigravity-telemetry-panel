@@ -260,11 +260,74 @@ def get_state_path(artifact_dir: str, conv_id: str, fallback_dir: Path | None = 
     return base / f".state_{conv_id or 'default'}.json"
 
 
+def _iter_lines_reverse(target: Path, chunk_size: int = 65536):
+    """Yield non-empty raw JSONL lines in reverse order by reading chunks backwards from EOF."""
+    try:
+        with target.open("rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            pos = fp.tell()
+            carry = b""
+            while pos > 0:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                fp.seek(pos)
+                data = fp.read(read_size) + carry
+                parts = data.split(b"\n")
+                if pos > 0:
+                    carry = parts[0]
+                    lines = parts[1:]
+                else:
+                    carry = b""
+                    lines = parts
+                for raw in reversed(lines):
+                    stripped = raw.strip()
+                    if stripped:
+                        yield stripped
+    except Exception:
+        return
+
+
+def _parse_json_line_bytes(raw: bytes) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _find_last_planner_for_hook(
+    transcript_path: Path | str,
+) -> tuple[dict[str, Any], dict[str, Any] | None, int] | None:
+    """Locate the latest PLANNER_RESPONSE and its immediate successor without parsing the full transcript."""
+    target = Path(transcript_path)
+    next_raw: bytes | None = None
+    for raw in _iter_lines_reverse(target):
+        if b"PLANNER_RESPONSE" in raw:
+            obj = _parse_json_line_bytes(raw)
+            if obj is not None and obj.get("type") == "PLANNER_RESPONSE":
+                next_entry = _parse_json_line_bytes(next_raw) if next_raw is not None else None
+                if obj.get("step_index") is not None:
+                    return obj, next_entry, 0
+                entries = read_transcript(target, cache=False)
+                planner_steps = [
+                    (idx, item) for idx, item in enumerate(entries) if item.get("type") == "PLANNER_RESPONSE"
+                ]
+                if not planner_steps:
+                    return None
+                last_idx, last_planner = planner_steps[-1]
+                succ = entries[last_idx + 1] if last_idx + 1 < len(entries) else None
+                return last_planner, succ, last_idx
+        next_raw = raw
+    return None
+
+
 def get_last_user_step_info(transcript_path: Path | str) -> tuple[int | None, float | None]:
     """Return `(step_index, created_at_ts)` for the latest explicit user input entry."""
-    entries = read_transcript(transcript_path, cache=False)
-    for item in reversed(entries):
-        if item.get("type") == "USER_INPUT" and item.get("source") == "USER_EXPLICIT":
+    for raw in _iter_lines_reverse(Path(transcript_path)):
+        if b"USER_EXPLICIT" not in raw:
+            continue
+        item = _parse_json_line_bytes(raw)
+        if item is not None and item.get("type") == "USER_INPUT" and item.get("source") == "USER_EXPLICIT":
             idx = item.get("step_index")
             ts = parse_iso_ts(item.get("created_at"))
             return (int(idx) if idx is not None else None), ts
@@ -338,17 +401,11 @@ def handle_post_invocation(
     transcript_path = str(payload.get("transcriptPath") or "")
     state_path = get_state_path(artifact_dir, conv_id, fallback_dir=fallback_dir)
 
-    entries = read_transcript(transcript_path, cache=False)
-    if not entries:
+    found = _find_last_planner_for_hook(transcript_path)
+    if found is None:
         return {}
 
-    planner_steps = [
-        (idx, item) for idx, item in enumerate(entries) if item.get("type") == "PLANNER_RESPONSE"
-    ]
-    if not planner_steps:
-        return {}
-
-    last_idx, last_planner = planner_steps[-1]
+    last_planner, next_entry, last_idx = found
     state = load_json_safe(state_path, {})
     inv_start_ts = float(state.get("inv_start_ts") or 0.0)
     has_tool_calls = bool(last_planner.get("tool_calls"))
@@ -364,11 +421,7 @@ def handle_post_invocation(
     if belongs_to_turn and not already_counted:
         if has_tool_calls:
             p_ts = parse_iso_ts(last_planner.get("created_at"))
-            next_ts = (
-                parse_iso_ts(entries[last_idx + 1].get("created_at"))
-                if last_idx + 1 < len(entries)
-                else None
-            )
+            next_ts = parse_iso_ts(next_entry.get("created_at")) if next_entry is not None else None
             if next_ts is not None and p_ts is not None and next_ts >= p_ts:
                 # Transcript timestamps are integer-second precision. When `next_ts == p_ts`, avoid
                 # clamping to 0.2s (which causes artificial tok/s spikes); prefer float hook bounds.
@@ -431,7 +484,15 @@ def compute_turn_metrics(
     last_user_step_idx = (
         entries[last_turn_entry_idx].get("step_index") if last_turn_entry_idx >= 0 else None
     )
-    u_ts = parse_iso_ts(entries[last_turn_entry_idx].get("created_at")) if last_turn_entry_idx >= 0 else None
+    if last_turn_entry_idx >= 0:
+        u_ts = parse_iso_ts(entries[last_turn_entry_idx].get("created_at"))
+    else:
+        u_ts = None
+        for item in entries:
+            ts = parse_iso_ts(item.get("created_at"))
+            if ts is not None:
+                u_ts = ts
+                break
     db_user_ts = parse_iso_ts(db_meta.get("last_user_input_time"))
     db_user_idx = db_meta.get("last_user_input_step_index")
     if (
@@ -441,11 +502,16 @@ def compute_turn_metrics(
     ):
         u_ts = db_user_ts
     state_matches_turn = (
-        last_user_step_idx is not None and state.get("last_user_step_idx") == last_user_step_idx
+        (last_user_step_idx is not None and state.get("last_user_step_idx") == last_user_step_idx)
+        or (
+            last_user_step_idx is None
+            and state.get("last_user_step_idx") is None
+            and "turn_start_ts" in state
+        )
     )
 
     turn_start_ts = float(state.get("turn_start_ts") or 0.0) if state_matches_turn else 0.0
-    if u_ts and (turn_start_ts <= 0 or abs(turn_start_ts - u_ts) > 2.0):
+    if u_ts and (turn_start_ts <= 0 or (last_user_step_idx is not None and abs(turn_start_ts - u_ts) > 2.0)):
         # Prefer the authoritative USER_INPUT timestamp when hook state was missing or shifted
         turn_start_ts = u_ts
     turn_end_ts = float(state.get("turn_end_ts") or 0.0) if state_matches_turn else 0.0

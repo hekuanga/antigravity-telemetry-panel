@@ -350,6 +350,134 @@ class HookLifecycleAndMetricsTests(unittest.TestCase):
             self.assertTrue(saved.get("in_flight"))
             self.assertEqual(saved.get("last_user_step_idx"), 2)
 
+    def test_subagent_without_user_explicit_keeps_hook_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub_dir = root / "sub1"
+            sub_tx = root / "sub_tx.jsonl"
+            t0 = timing.parse_iso_ts("2026-12-14T10:00:00Z")
+            assert t0 is not None
+            sub_tx.write_text(
+                json.dumps({
+                    "type": "SYSTEM_MESSAGE",
+                    "step_index": 0,
+                    "created_at": "2026-12-14T10:00:00Z",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            timing.handle_pre_invocation(
+                {
+                    "conversationId": "sub1",
+                    "artifactDirectoryPath": str(sub_dir),
+                    "transcriptPath": str(sub_tx),
+                    "invocationNum": 0,
+                },
+                now=t0 + 0.2,
+            )
+            with sub_tx.open("a", encoding="utf-8") as fp:
+                fp.write(
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "status": "DONE",
+                        "output_tokens": 200,
+                        "created_at": "2026-12-14T10:00:02Z",
+                    }) + "\n"
+                )
+            timing.handle_post_invocation(
+                {
+                    "conversationId": "sub1",
+                    "artifactDirectoryPath": str(sub_dir),
+                    "transcriptPath": str(sub_tx),
+                },
+                now=t0 + 2.2,
+            )
+            state = timing.load_json_safe(sub_dir / "scratch" / ".telemetry_state.json", {})
+            entries = timing.read_transcript(sub_tx, cache=False)
+            planner_steps = [(i, e) for i, e in enumerate(entries) if e.get("type") == "PLANNER_RESPONSE"]
+            metrics = timing.compute_turn_metrics(
+                entries,
+                -1,
+                planner_steps,
+                state,
+                {"status": "CASCADE_RUN_STATUS_IDLE"},
+                file_age_s=1.0,
+                now=t0 + 20.0,
+            )
+            self.assertFalse(metrics["is_running"])
+            self.assertAlmostEqual(metrics["turn_latency_s"], 2.0, places=2)
+            self.assertAlmostEqual(metrics["turn_model_s"], 2.0, places=2)
+            self.assertAlmostEqual(metrics["turn_tok_per_s"], 100.0, places=1)
+
+    def test_reverse_tail_scan_handles_large_multichunk_transcript_with_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conv_dir = root / "big_conv"
+            tx = root / "big_tx.jsonl"
+            t0 = timing.parse_iso_ts("2026-12-14T10:00:00Z")
+            assert t0 is not None
+            lines = [
+                json.dumps({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "step_index": 10,
+                    "content": "跨分块中文测试",
+                    "created_at": "2026-12-14T10:00:00Z",
+                }, ensure_ascii=False),
+            ]
+            # Insert >150KB of GENERIC tool output lines so reverse reader crosses multiple 64KB chunks
+            pad = "日志内容中文填充-" * 180
+            for i in range(11, 71):
+                lines.append(json.dumps({
+                    "type": "GENERIC",
+                    "step_index": i,
+                    "content": pad,
+                    "created_at": "2026-12-14T10:00:01Z",
+                }, ensure_ascii=False))
+            lines.append(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 71,
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file"}],
+                "output_tokens": 300,
+                "created_at": "2026-12-14T10:00:02Z",
+            }))
+            lines.append(json.dumps({
+                "type": "GENERIC",
+                "step_index": 72,
+                "status": "DONE",
+                "created_at": "2026-12-14T10:00:04Z",
+            }))
+            # Omit trailing newline intentionally to verify EOF edge handling
+            tx.write_bytes("\n".join(lines).encode("utf-8"))
+            self.assertGreater(tx.stat().st_size, 150_000)
+
+            u_idx, u_ts = timing.get_last_user_step_info(tx)
+            self.assertEqual(u_idx, 10)
+            self.assertAlmostEqual(u_ts, t0, places=3)
+
+            timing.handle_pre_invocation(
+                {
+                    "conversationId": "big_conv",
+                    "artifactDirectoryPath": str(conv_dir),
+                    "transcriptPath": str(tx),
+                    "invocationNum": 0,
+                },
+                now=t0 + 0.5,
+            )
+            timing.handle_post_invocation(
+                {
+                    "conversationId": "big_conv",
+                    "artifactDirectoryPath": str(conv_dir),
+                    "transcriptPath": str(tx),
+                },
+                now=t0 + 4.5,
+            )
+            state = timing.load_json_safe(conv_dir / "scratch" / ".telemetry_state.json", {})
+            self.assertEqual(state["last_user_step_idx"], 10)
+            self.assertEqual(state["turn_output_tok"], 300)
+            self.assertAlmostEqual(state["turn_model_s"], 2.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
