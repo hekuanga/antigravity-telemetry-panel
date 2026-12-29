@@ -52,7 +52,13 @@ let lastDiagHtml = '';
 let pointerDownInContent = false;
 let pointerDownReleaseTimer: number | null = null;
 let deferredSnap: Snapshot | null = null;
+let convChangeEpoch = 0;
 const fetchWaiters: Array<() => void> = [];
+
+function markConvChanged(): void {
+  convChangeEpoch += 1;
+  deferredSnap = null;
+}
 
 function releasePointerGuard(): void {
   if (pointerDownReleaseTimer !== null) {
@@ -64,8 +70,14 @@ function releasePointerGuard(): void {
   if (deferredSnap !== null) {
     const next = deferredSnap;
     deferredSnap = null;
+    if (store.selectedConvId && next.conversationId !== store.selectedConvId) {
+      return;
+    }
     window.setTimeout(() => {
-      if (!pointerDownInContent) render(next);
+      if (!pointerDownInContent) {
+        if (store.selectedConvId && next.conversationId !== store.selectedConvId) return;
+        render(next);
+      }
     }, 0);
   }
 }
@@ -93,31 +105,34 @@ function stopLiveTimer(): void {
   }
 }
 
+function refreshLiveTimerText(): void {
+  const el = document.getElementById('liveTimer');
+  if (!el) return;
+  const elapsed = store.getCurrentLiveElapsedS();
+  const totalTenths = Math.round(Math.max(0, elapsed) * 10);
+  if (totalTenths < 600) {
+    el.textContent = `${(totalTenths / 10).toFixed(1)}s`;
+  } else {
+    const m = Math.floor(totalTenths / 600);
+    const sec = (totalTenths % 600) / 10;
+    el.textContent = `${m}m${sec < 10 ? `0${sec.toFixed(1)}` : sec.toFixed(1)}s`;
+  }
+}
+
 function syncLiveTimerUi(): void {
   if (!store.liveTimerActive) {
     stopLiveTimer();
     return;
   }
   if (liveTimer === null) {
-    liveTimer = window.setInterval(() => {
-      const el = document.getElementById('liveTimer');
-      if (!el) return;
-      const elapsed = store.getCurrentLiveElapsedS();
-      const totalTenths = Math.round(Math.max(0, elapsed) * 10);
-      if (totalTenths < 600) {
-        el.textContent = `${(totalTenths / 10).toFixed(1)}s`;
-      } else {
-        const m = Math.floor(totalTenths / 600);
-        const sec = (totalTenths % 600) / 10;
-        el.textContent = `${m}m${sec < 10 ? `0${sec.toFixed(1)}` : sec.toFixed(1)}s`;
-      }
-    }, 100);
+    liveTimer = window.setInterval(refreshLiveTimerText, 100);
   }
 }
 
 function recalcHostPageSize(): void {
   if (store.activeTab === 'settings' || store.uiPrefs.pageSize > 0) return;
-  if (store.activeTab === 'detail' && store.detailTab !== 'steps') return;
+  const isDetailPane = store.isShowingDetailPane();
+  if (isDetailPane && store.detailTab !== 'steps') return;
   const wrap = document.getElementById('stepsWrap');
   if (!wrap) return;
 
@@ -136,10 +151,10 @@ function recalcHostPageSize(): void {
     pagerH: (wrap.querySelector('.pager') as HTMLElement | null)?.getBoundingClientRect().height || 32,
     rowH: store.lastRowH,
     hasHostMaxHeight: store.hostMaxHeightPx !== null,
-    isDetail: store.activeTab === 'detail',
+    isDetail: isDetailPane,
   });
 
-  if (store.updateDynamicRows(fit, store.activeTab === 'detail') && store.latestSnap) {
+  if (store.updateDynamicRows(fit, isDetailPane) && store.latestSnap) {
     render(store.latestSnap);
   }
 }
@@ -344,7 +359,7 @@ function syncPricingInputsFromDraft(): void {
   ];
   for (const [id, val] of pairs) {
     const el = document.getElementById(id) as HTMLInputElement | null;
-    if (el) el.value = val;
+    if (el && el.value !== val) el.value = val;
   }
 }
 
@@ -371,10 +386,10 @@ function syncNavBadges(snap: Snapshot | null): void {
 }
 
 function syncDraftUi(): void {
-  const { dirty, errorMsg } = store.pricingDraft;
+  const { dirty, pinnedDraft, errorMsg } = store.pricingDraft;
   document.getElementById('draftBadge')?.classList.toggle('hidden', !dirty);
   const revertBtn = document.getElementById('revertPricingBtn') as HTMLButtonElement | null;
-  if (revertBtn) revertBtn.disabled = !dirty;
+  if (revertBtn) revertBtn.disabled = !dirty && !pinnedDraft;
   const errEl = document.getElementById('pricingError');
   if (errEl) {
     errEl.textContent = errorMsg;
@@ -532,7 +547,14 @@ function syncToolbar(snap: Snapshot | null): void {
     settingsEl.classList.toggle('hidden', store.activeTab !== 'settings');
     if (store.activeTab === 'settings') {
       syncSettingsLayoutUi();
-      if (!store.pricingDraft.dirty && !store.pricingDraft.providerMenuOpen && !store.tierEditorOpen && snap) {
+      if (
+        !store.pricingDraft.dirty &&
+        !store.pricingDraft.pinnedDraft &&
+        !store.pricingDraft.providerMenuOpen &&
+        !store.tierEditorOpen &&
+        !document.activeElement?.closest('#pricingCard') &&
+        snap
+      ) {
         populatePricingDrawer(snap);
       } else {
         updatePricingStatusText(snap);
@@ -604,10 +626,9 @@ function render(snap: Snapshot | null): void {
     nextHtml = renderMainContentHtml(snap, store);
   }
 
-  const nextSig = nextHtml.replace(
-    /(<span class="time-text[^>]*>)[^<]*(<\/span>)/,
-    '$1$2',
-  );
+  const nextSig = nextHtml
+    .replace(/(<span class="time-text[^>]*>)[^<]*(<\/span>)/, '$1$2')
+    .replace(/(<span id="liveTimer">)[^<]*(<\/span>)/, '$1$2');
   const domChanged = nextSig !== lastContentSig;
   if (domChanged && pointerDownInContent) {
     deferredSnap = snap;
@@ -617,14 +638,19 @@ function render(snap: Snapshot | null): void {
   if (domChanged) {
     content.innerHTML = nextHtml;
     lastContentSig = nextSig;
-  } else if (snap && !snap.empty && snap.updatedAt) {
-    const timeEl = content.querySelector('.time-text');
-    if (timeEl) {
-      timeEl.textContent = new Date(snap.updatedAt).toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
+  } else if (snap && !snap.empty) {
+    if (snap.updatedAt) {
+      const timeEl = content.querySelector('.time-text');
+      if (timeEl) {
+        timeEl.textContent = new Date(snap.updatedAt).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+      }
+    }
+    if (store.liveTimerActive) {
+      refreshLiveTimerText();
     }
   }
 
@@ -730,11 +756,25 @@ function ensureShell(): void {
     if (switchEl) {
       const targetCid = switchEl.getAttribute('data-switch-conv') || '';
       if (targetCid) {
+        const isSubagentJump = switchEl.getAttribute('data-switch-subagent') === '1';
         hideTip();
+        markConvChanged();
         store.selectConversation(targetCid);
-        switchMainTab('live');
-        syncToolbar(store.latestSnap);
-        void fetchSnapshot(false, true);
+        if (isSubagentJump) {
+          store.detailTab = 'steps';
+          if (!store.isWideLayout) {
+            switchMainTab('detail');
+          } else {
+            switchMainTab('live');
+            render(store.latestSnap);
+          }
+          syncToolbar(store.latestSnap);
+          void fetchSnapshot(true, true);
+        } else {
+          switchMainTab('live');
+          syncToolbar(store.latestSnap);
+          void fetchSnapshot(false, true);
+        }
       }
       return;
     }
@@ -888,6 +928,7 @@ function bindControls(): void {
   const select = document.getElementById('convSelect') as HTMLSelectElement | null;
   if (select) {
     select.onchange = () => {
+      markConvChanged();
       store.selectConversation(select.value);
       syncToolbar(store.latestSnap);
       void fetchSnapshot(false, true);
@@ -897,6 +938,7 @@ function bindControls(): void {
   const unlockBtn = document.getElementById('unlockConvBtn');
   if (unlockBtn) {
     unlockBtn.onclick = () => {
+      markConvChanged();
       store.selectConversation('');
       syncToolbar(store.latestSnap);
       void fetchSnapshot(false, true);
@@ -1311,6 +1353,7 @@ async function fetchSnapshot(forceFull = false, queueIfBusy = false): Promise<vo
     });
   }
   inFlight = true;
+  const reqEpoch = convChangeEpoch;
   try {
     const args: Record<string, unknown> = {};
     if (store.selectedConvId) args.conversationId = store.selectedConvId;
@@ -1324,10 +1367,12 @@ async function fetchSnapshot(forceFull = false, queueIfBusy = false): Promise<vo
     });
     if (res && res.structuredContent) {
       store.recordPollSuccess();
-      render(res.structuredContent as Snapshot);
+      if (reqEpoch === convChangeEpoch) {
+        render(res.structuredContent as Snapshot);
+      }
     }
   } catch {
-    if (store.recordPollError() && store.latestSnap) {
+    if (reqEpoch === convChangeEpoch && store.recordPollError() && store.latestSnap) {
       render(store.latestSnap);
     }
   } finally {
@@ -1383,6 +1428,7 @@ function refreshOnHover(): void {
 app.ontoolinput = (input) => {
   const cid = typeof input.arguments?.conversationId === 'string' ? input.arguments.conversationId.trim() : '';
   if (cid) {
+    markConvChanged();
     store.selectConversation(cid, true);
   }
 };

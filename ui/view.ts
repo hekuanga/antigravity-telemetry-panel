@@ -42,130 +42,134 @@ export function renderShellHtml(refreshIntervalMs: number): string {
     <main id="content" role="tabpanel"><div class="empty">正在加载用量数据…</div></main>
 
     <section id="settingsView" class="settings-view hidden" role="tabpanel" aria-labelledby="tabSettings">
-      <div class="settings-card">
-        <div class="sec-head">
-          <span class="sec-title">视图预设与首屏布局</span>
-          <span id="presetCustomTag" class="custom-tag hidden">已微调</span>
-        </div>
-        <div class="preset-bar" role="group" aria-label="视图预设">
-          <button type="button" class="preset-btn" data-preset="minimal">极简<small>仅核心指标</small></button>
-          <button type="button" class="preset-btn active" data-preset="balanced">平衡<small>推荐默认</small></button>
-          <button type="button" class="preset-btn" data-preset="full">全量<small>展开全部明细</small></button>
-        </div>
-
-        <div class="sub-label">模块显隐与顺序（仅控制「实时」首屏，明细页始终全量可查）</div>
-        <div id="moduleOrderList" class="mod-list"></div>
-
-        <div class="sub-label">信息密度与统计口径</div>
-        <div class="density-grid">
-          <label class="check-chip"><input id="optPriceSub" type="checkbox" /><span>常驻单价摘要</span></label>
-          <label class="check-chip"><input id="optTokenSplit" type="checkbox" /><span>常驻 Token 拆解</span></label>
-          <label class="check-chip"><input id="optFullCols" type="checkbox" /><span>首屏显示全 5 列</span></label>
-          <label class="check-chip"><input id="optCardBorder" type="checkbox" /><span>独立卡片边框</span></label>
-          <label class="check-chip span-2" data-tip="optSubagents"><input id="optIncludeSubagents" type="checkbox" checked /><span>合并子代理（Subagent）消耗到主会话</span></label>
-          <label class="check-chip span-2" data-tip="optLockSidePane"><input id="optLockSidePaneConv" type="checkbox" /><span>侧栏打开时默认锁定首屏会话（不自动跟随切换）</span></label>
-        </div>
-      </div>
-
-      <div class="settings-card settings-compact-row">
-        <label class="compact-kv">
-          <span>刷新间隔</span>
-          <div class="interval-box">
-            <input id="intervalInput" type="number" min="${MIN_INTERVAL_S}" max="${MAX_INTERVAL_S}" step="0.5" value="${fmtIntervalSec(refreshIntervalMs)}" aria-label="自动刷新间隔秒数" />
-            <span>s</span>
+      <div class="settings-col">
+        <div class="settings-card">
+          <div class="sec-head">
+            <span class="sec-title">视图预设与首屏布局</span>
+            <span id="presetCustomTag" class="custom-tag hidden">已微调</span>
           </div>
-        </label>
-        <div class="compact-sep" aria-hidden="true"></div>
-        <div class="compact-kv">
-          <span>每页条数</span>
-          <div class="pagesize-controls">
-            <button id="pageSizeAutoBtn" type="button" class="active">自动</button>
-            <input id="pageSizeInput" class="mono" type="number" min="4" max="50" placeholder="自动" aria-label="每页调用条数" />
+          <div class="preset-bar" role="group" aria-label="视图预设">
+            <button type="button" class="preset-btn" data-preset="minimal">极简<small>仅核心指标</small></button>
+            <button type="button" class="preset-btn active" data-preset="balanced">平衡<small>推荐默认</small></button>
+            <button type="button" class="preset-btn" data-preset="full">全量<small>展开全部明细</small></button>
+          </div>
+
+          <div class="sub-label">模块显隐与顺序（仅控制「实时」首屏，明细页始终全量可查）</div>
+          <div id="moduleOrderList" class="mod-list"></div>
+
+          <div class="sub-label">信息密度与统计口径</div>
+          <div class="density-grid">
+            <label class="check-chip"><input id="optPriceSub" type="checkbox" /><span>常驻单价摘要</span></label>
+            <label class="check-chip"><input id="optTokenSplit" type="checkbox" /><span>常驻 Token 拆解</span></label>
+            <label class="check-chip"><input id="optFullCols" type="checkbox" /><span>首屏显示全 5 列</span></label>
+            <label class="check-chip"><input id="optCardBorder" type="checkbox" /><span>独立卡片边框</span></label>
+            <label class="check-chip span-2" data-tip="optSubagents"><input id="optIncludeSubagents" type="checkbox" checked /><span>合并子代理（Subagent）消耗到主会话</span></label>
+            <label class="check-chip span-2" data-tip="optLockSidePane"><input id="optLockSidePaneConv" type="checkbox" /><span>侧栏打开时默认锁定首屏会话（不自动跟随切换）</span></label>
           </div>
         </div>
-      </div>
 
-      <div class="settings-card settings-compact-row">
-        <label class="compact-kv" data-tip="budgetDaily">
-          <span>今日预警</span>
-          <div class="interval-box">
-            <span>¥</span>
-            <input id="dailyBudgetInput" class="budget-input" type="number" min="0" max="100000" step="1" placeholder="关闭" aria-label="今日费用预警阈值人民币" />
-          </div>
-        </label>
-        <div class="compact-sep" aria-hidden="true"></div>
-        <label class="compact-kv" data-tip="budgetTurn">
-          <span>单轮预警</span>
-          <div class="interval-box">
-            <span>¥</span>
-            <input id="turnBudgetInput" class="budget-input" type="number" min="0" max="100000" step="0.5" placeholder="关闭" aria-label="单次任务费用预警阈值人民币" />
-          </div>
-        </label>
-      </div>
-
-      <div id="pricingCard" class="settings-card">
-        <div class="drawer-head">
-          <span class="drawer-title-wrap">模型单价、供应商与汇率（$/1M tok）<span id="draftBadge" class="draft-badge hidden">未保存</span></span>
-        </div>
-        <div id="drawerModelInfo" class="drawer-model-info tip-target" data-tip="cost"></div>
-        <div id="sessionModelsWrap" class="session-models hidden"></div>
-        <div class="drawer-row">
-          <label class="f-wide">
-            <span>匹配前缀 / 模型名</span>
-            <input id="pModelKey" type="text" placeholder="如 gemini-4-neon" />
+        <div class="settings-card settings-compact-row">
+          <label class="compact-kv">
+            <span>刷新间隔</span>
+            <div class="interval-box">
+              <input id="intervalInput" type="number" min="${MIN_INTERVAL_S}" max="${MAX_INTERVAL_S}" step="0.5" value="${fmtIntervalSec(refreshIntervalMs)}" aria-label="自动刷新间隔秒数" />
+              <span>s</span>
+            </div>
           </label>
-          <label class="f-sm">
-            <span class="rate-label-row">
-              <span id="pRateLabel" class="tip-target" data-tip="fx">汇率 ¥/$</span>
-              <button id="resetFxBtn" type="button" class="inline-reset hidden" data-tip="btnResetFx">自动</button>
-            </span>
-            <input id="pRate" type="number" step="0.0001" min="0.1" />
-          </label>
+          <div class="compact-sep" aria-hidden="true"></div>
+          <div class="compact-kv">
+            <span>每页条数</span>
+            <div class="pagesize-controls">
+              <button id="pageSizeAutoBtn" type="button" class="active">自动</button>
+              <input id="pageSizeInput" class="mono" type="number" min="4" max="50" placeholder="自动" aria-label="每页调用条数" />
+            </div>
+          </div>
         </div>
-        <div id="providerRow" class="drawer-row hidden">
-          <label class="f-wide">
-            <span>供应商（默认官方直连）</span>
-            <div id="providerSelectBox" class="prov-select">
-              <button id="pProviderBtn" type="button" class="prov-trigger" aria-haspopup="listbox"></button>
-              <div id="pProviderMenu" class="prov-menu hidden" role="listbox"></div>
+
+        <div class="settings-card settings-compact-row">
+          <label class="compact-kv" data-tip="budgetDaily">
+            <span>今日预警</span>
+            <div class="interval-box">
+              <span>¥</span>
+              <input id="dailyBudgetInput" class="budget-input" type="number" min="0" max="100000" step="1" placeholder="关闭" aria-label="今日费用预警阈值人民币" />
+            </div>
+          </label>
+          <div class="compact-sep" aria-hidden="true"></div>
+          <label class="compact-kv" data-tip="budgetTurn">
+            <span>单轮预警</span>
+            <div class="interval-box">
+              <span>¥</span>
+              <input id="turnBudgetInput" class="budget-input" type="number" min="0" max="100000" step="0.5" placeholder="关闭" aria-label="单次任务费用预警阈值人民币" />
             </div>
           </label>
         </div>
-        <div class="drawer-row four">
-          <label>
-            <span>输入 $/1M</span>
-            <input id="pIn" type="number" step="0.01" min="0" />
-          </label>
-          <label>
-            <span>缓存 $/1M</span>
-            <input id="pCache" type="number" step="0.005" min="0" />
-          </label>
-          <label>
-            <span>输出 $/1M</span>
-            <input id="pOut" type="number" step="0.05" min="0" />
-          </label>
-          <label>
-            <span>窗口 (k)</span>
-            <input id="pCtxK" type="number" step="1" min="1" />
-          </label>
-        </div>
-        <div class="tier-head-row">
-          <div id="tierSummaryLine" class="tier-summary-line">分段阶梯：无</div>
-          <button id="toggleTierEditBtn" type="button" class="inline-reset" data-tip="btnEditTiers">编辑阶梯</button>
-        </div>
-        <div id="tierEditor" class="tier-editor hidden"></div>
-        <div id="pricingError" class="drawer-error hidden" role="alert"></div>
-        <div class="drawer-actions">
-          <button id="syncOnlineBtn" type="button" data-tip="btnSync">同步在线</button>
-          <button id="revertPricingBtn" type="button" data-tip="btnRevert" disabled>撤销</button>
-          <button id="deleteOverrideBtn" type="button" class="danger-btn hidden" data-tip="btnDeleteOverride">删覆盖</button>
-          <button id="savePricingBtn" type="button" class="primary-btn">保存并重算</button>
-        </div>
-        <div id="pricingStatus" class="drawer-status tip-target" data-tip="fx"></div>
-        <div id="localOverridesWrap" class="overrides-wrap hidden"></div>
+
+        <div id="diagCard" class="settings-card diag-card"></div>
       </div>
 
-      <div id="diagCard" class="settings-card diag-card"></div>
+      <div class="settings-col">
+        <div id="pricingCard" class="settings-card">
+          <div class="drawer-head">
+            <span class="drawer-title-wrap">模型单价、供应商与汇率（$/1M tok）<span id="draftBadge" class="draft-badge hidden">未保存</span></span>
+          </div>
+          <div id="drawerModelInfo" class="drawer-model-info tip-target" data-tip="cost"></div>
+          <div id="sessionModelsWrap" class="session-models hidden"></div>
+          <div class="drawer-row">
+            <label class="f-wide">
+              <span>匹配前缀 / 模型名</span>
+              <input id="pModelKey" type="text" placeholder="如 gemini-4-neon" />
+            </label>
+            <label class="f-sm">
+              <span class="rate-label-row">
+                <span id="pRateLabel" class="tip-target" data-tip="fx">汇率 ¥/$</span>
+                <button id="resetFxBtn" type="button" class="inline-reset hidden" data-tip="btnResetFx">自动</button>
+              </span>
+              <input id="pRate" type="number" step="0.0001" min="0.1" />
+            </label>
+          </div>
+          <div id="providerRow" class="drawer-row hidden">
+            <label class="f-wide">
+              <span>供应商（默认官方直连）</span>
+              <div id="providerSelectBox" class="prov-select">
+                <button id="pProviderBtn" type="button" class="prov-trigger" aria-haspopup="listbox"></button>
+                <div id="pProviderMenu" class="prov-menu hidden" role="listbox"></div>
+              </div>
+            </label>
+          </div>
+          <div class="drawer-row four">
+            <label>
+              <span>输入 $/1M</span>
+              <input id="pIn" type="number" step="0.01" min="0" />
+            </label>
+            <label>
+              <span>缓存 $/1M</span>
+              <input id="pCache" type="number" step="0.005" min="0" />
+            </label>
+            <label>
+              <span>输出 $/1M</span>
+              <input id="pOut" type="number" step="0.05" min="0" />
+            </label>
+            <label>
+              <span>窗口 (k)</span>
+              <input id="pCtxK" type="number" step="1" min="1" />
+            </label>
+          </div>
+          <div class="tier-head-row">
+            <div id="tierSummaryLine" class="tier-summary-line">分段阶梯：无</div>
+            <button id="toggleTierEditBtn" type="button" class="inline-reset" data-tip="btnEditTiers">编辑阶梯</button>
+          </div>
+          <div id="tierEditor" class="tier-editor hidden"></div>
+          <div id="pricingError" class="drawer-error hidden" role="alert"></div>
+          <div class="drawer-actions">
+            <button id="syncOnlineBtn" type="button" data-tip="btnSync">同步在线</button>
+            <button id="revertPricingBtn" type="button" data-tip="btnRevert" disabled>撤销</button>
+            <button id="deleteOverrideBtn" type="button" class="danger-btn hidden" data-tip="btnDeleteOverride">删覆盖</button>
+            <button id="savePricingBtn" type="button" class="primary-btn">保存并重算</button>
+          </div>
+          <div id="pricingStatus" class="drawer-status tip-target" data-tip="fx"></div>
+          <div id="localOverridesWrap" class="overrides-wrap hidden"></div>
+        </div>
+      </div>
     </section>
 
     <div id="hoverTip" class="hover-tip hidden"></div>
@@ -230,12 +234,24 @@ export function formatTierSummaryText(tiers: PricingTier[]): { text: string; has
   return { text: `分段阶梯：${desc}`, hasTier: true };
 }
 
+function isPendingFirstStep(snap: Snapshot): boolean {
+  return (!snap.model || snap.model === 'unknown') && (snap.steps ?? 0) === 0;
+}
+
+function getStatsBadgeCount(snap: Snapshot, store?: PanelStore): number {
+  const activeRange: StatsRange = store?.statsRange ?? snap.periodStats?.range ?? 'today';
+  if (snap.periodStats && snap.periodStats.range === activeRange) {
+    return snap.periodStats.breakdown.length;
+  }
+  return (snap.todayBreakdown || []).length;
+}
+
 export function renderTierEditorHtml(tiers: PricingTier[]): string {
   const rows = tiers
     .map(
       (t, idx) => `
       <div class="tier-row" data-tier-idx="${idx}">
-        <label><span>阈值(k)</span><input type="number" min="1" step="10" data-tier-field="thresholdK" data-tier-idx="${idx}" value="${Math.round(t.threshold / 1000)}" /></label>
+        <label><span>阈值(k)</span><input type="number" min="1" step="10" data-tier-field="thresholdK" data-tier-idx="${idx}" value="${t.threshold > 0 ? Math.round(t.threshold / 1000) : ''}" /></label>
         <label><span>输入</span><input type="number" min="0" step="0.01" data-tier-field="inputPerM" data-tier-idx="${idx}" value="${t.inputPerM}" /></label>
         <label><span>缓存</span><input type="number" min="0" step="0.005" data-tier-field="cacheReadPerM" data-tier-idx="${idx}" value="${t.cacheReadPerM}" /></label>
         <label><span>输出</span><input type="number" min="0" step="0.05" data-tier-field="outputPerM" data-tier-idx="${idx}" value="${t.outputPerM}" /></label>
@@ -350,6 +366,12 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
   const ap = snap.activePricing;
 
   if (key === 'cost') {
+    if (isPendingFirstStep(snap)) {
+      return `
+        <div class="tip-title">等待首步模型响应</div>
+        <div class="tip-mini">当前会话尚未记录模型与 Token 消耗，首步返回后将自动匹配对应模型单价。</div>
+      `;
+    }
     if (!ap) return '';
     const tiers = ap.tiers || [];
     const tierRowsHtml =
@@ -650,7 +672,7 @@ export function renderMetaStripHtml(snap: Snapshot, store: PanelStore, nowPerfMs
       : `<span class="sec-badge tip-target" data-tip="speed">已暂停 ${fmtDur(snap.turnLatencyS ?? 0)}</span>`
     : `<span class="sec-badge tip-target" data-tip="speed">耗时 ${fmtDur(snap.turnLatencyS ?? 0)}</span>`;
 
-  const isPendingFirst = (!snap.model || snap.model === 'unknown') && (snap.steps ?? 0) === 0;
+  const isPendingFirst = isPendingFirstStep(snap);
   const ap = snap.activePricing;
   const priceTag =
     !isPendingFirst && ap
@@ -916,7 +938,7 @@ export function renderStepsTableHtml(
         </div>
       </div>`
     : `<div class="steps-title">
-        ${renderDetailSubtabsHtml('steps', vm.fullTotal, (snap.modelBreakdown || []).length, (snap.todayBreakdown || []).length)}
+        ${renderDetailSubtabsHtml('steps', vm.fullTotal, (snap.modelBreakdown || []).length, getStatsBadgeCount(snap, store))}
         <div class="steps-actions">
           <button type="button" class="filter-pill${store.onlyCurrentTurn ? ' active' : ''}" data-action="toggle-only-turn" data-tip="btnOnlyTurn">仅本次</button>
           <button type="button" class="export-btn" data-action="export-csv" data-tip="btnExportCsv">CSV</button>
@@ -947,7 +969,7 @@ export function renderStepsTableHtml(
   `;
 }
 
-export function renderModelsDetailHtml(snap: Snapshot): string {
+export function renderModelsDetailHtml(snap: Snapshot, store?: PanelStore): string {
   const models = snap.modelBreakdown || [];
   const subagents = snap.subagents || [];
   const fullTotal = snap.recentStepsTotal ?? snap.steps ?? (snap.recentSteps || []).length;
@@ -979,7 +1001,7 @@ export function renderModelsDetailHtml(snap: Snapshot): string {
                const dot = sa.isRunning ? '<i class="sa-run-dot"></i>' : '';
                const turnTag = sa.inCurrentTurn ? '<span class="cp-mini">本轮</span>' : '';
                return `
-                 <button type="button" class="model-item today-conv-item tip-target" data-switch-conv="${esc(sa.id)}" data-tip="subagent-${si}">
+                 <button type="button" class="model-item today-conv-item tip-target" data-switch-conv="${esc(sa.id)}" data-switch-subagent="1" data-tip="subagent-${si}">
                    <div class="model-item-top">
                      <span class="model-item-name">${dot}${esc(sa.title)}${turnTag}</span>
                      <span class="mono model-item-cost">${fmtCny(sa.costCny)}</span>
@@ -998,7 +1020,7 @@ export function renderModelsDetailHtml(snap: Snapshot): string {
   return `
     <div id="stepsWrap" class="panel-card steps-wrap detail-wrap">
       <div class="steps-title">
-        ${renderDetailSubtabsHtml('models', fullTotal, models.length, (snap.periodStats?.breakdown || snap.todayBreakdown || []).length)}
+        ${renderDetailSubtabsHtml('models', fullTotal, models.length, getStatsBadgeCount(snap, store))}
         <div class="steps-actions">
           <button type="button" class="export-btn" data-action="export-md" data-tip="btnExportMd">复制 MD</button>
         </div>
@@ -1031,15 +1053,20 @@ export function renderTodayDetailHtml(snap: Snapshot, store?: PanelStore): strin
   let trendHtml = '';
   if (trend.length > 0) {
     const maxCost = Math.max(...trend.map((t) => t.costCny), 0.0001);
-    const labelStep = trend.length > 10 ? Math.ceil(trend.length / 6) : 1;
+    const n = trend.length;
+    const labelStep = n > 10 ? Math.ceil(n / 5) : 1;
     const bars = trend
       .map((pt, idx) => {
         const pct = pt.costCny > 0 ? Math.max(6, Math.round((pt.costCny / maxCost) * 100)) : 2;
-        const showLbl = idx === 0 || idx === trend.length - 1 || idx % labelStep === 0;
+        const showLbl =
+          idx === 0 ||
+          idx === n - 1 ||
+          (idx % labelStep === 0 && n - 1 - idx >= Math.ceil(labelStep * 0.6));
+        const lblCls = idx === 0 ? ' trend-lbl-start' : idx === n - 1 ? ' trend-lbl-end' : '';
         return `
           <div class="trend-col tip-target" data-tip="trend-${idx}">
             <div class="trend-bar-wrap"><div class="trend-bar${pt.costCny > 0 ? '' : ' zero'}" style="height: ${pct}%"></div></div>
-            <span class="trend-lbl mono">${showLbl ? esc(pt.date) : ''}</span>
+            <span class="trend-lbl mono${lblCls}">${showLbl ? esc(pt.date) : ''}</span>
           </div>
         `;
       })
@@ -1166,7 +1193,7 @@ export function renderMainContentHtml(snap: Snapshot, store: PanelStore, nowPerf
   const metaHtml = renderMetaStripHtml(snap, store, nowPerfMs);
   const renderDetailPane = (): string =>
     store.detailTab === 'models'
-      ? renderModelsDetailHtml(snap)
+      ? renderModelsDetailHtml(snap, store)
       : store.detailTab === 'today'
         ? renderTodayDetailHtml(snap, store)
         : renderStepsTableHtml(snap, store, true, false);

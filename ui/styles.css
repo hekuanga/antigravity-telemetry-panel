@@ -752,6 +752,12 @@ tr.cur-turn td:first-child { box-shadow: inset 3px 0 0 #3b82f6; }
   flex-direction: column;
   gap: 7px;
 }
+.settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
 .settings-card {
   background: var(--surface);
   border: 1px solid var(--bd);
@@ -1540,7 +1546,7 @@ tr.cur-turn td:first-child { box-shadow: inset 3px 0 0 #3b82f6; }
 .trend-chart {
   display: flex;
   align-items: flex-end;
-  gap: 3px;
+  gap: 2px;
   height: 58px;
 }
 .trend-col {
@@ -1576,6 +1582,8 @@ tr.cur-turn td:first-child { box-shadow: inset 3px 0 0 #3b82f6; }
   color: var(--fg2);
   white-space: nowrap;
 }
+.trend-lbl-start { align-self: flex-start; }
+.trend-lbl-end { align-self: flex-end; }
 
 /* Session model quick chips in Settings */
 .session-models {
@@ -1654,6 +1662,12 @@ tr.cur-turn td:first-child { box-shadow: inset 3px 0 0 #3b82f6; }
     align-items: start;
   }
   .wide-left .panel-card:last-child { margin-bottom: 0; }
+  .settings-view {
+    display: grid;
+    grid-template-columns: minmax(340px, 1fr) minmax(380px, 1.15fr);
+    gap: 10px;
+    align-items: start;
+  }
 }
 
 /* Narrow sidebar responsive adjustments */

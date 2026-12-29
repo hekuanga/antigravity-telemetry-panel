@@ -9,7 +9,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "CC-BY-NC-4.0",
   "type": "module",
   "dependencies": {
     "esbuild": "^0.28.2"

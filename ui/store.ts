@@ -32,6 +32,19 @@ export interface ProviderOption {
   tiers: PricingTier[];
 }
 
+export interface ModelPricingInfo {
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow: number;
+  tiers: PricingTier[];
+  providerName?: string;
+  providerOfficial?: boolean;
+  source: 'local' | 'online' | 'builtin' | 'default';
+  matchedKey: string;
+  suggestedKey: string;
+}
+
 export interface ModelRow {
   model: string;
   steps: number;
@@ -42,6 +55,7 @@ export interface ModelRow {
   cachePct: number;
   costCny: number;
   costSharePct: number;
+  pricing?: ModelPricingInfo;
 }
 
 export interface TodayConvRow {
@@ -265,6 +279,7 @@ export interface PricingDraftState {
   providerName: string;
   providerOfficial: boolean;
   dirty: boolean;
+  pinnedDraft: boolean;
   errorMsg: string;
   statusMsg: string;
   syncingOnline: boolean;
@@ -594,6 +609,7 @@ function emptyPricingDraft(): PricingDraftState {
     providerName: '',
     providerOfficial: false,
     dirty: false,
+    pinnedDraft: false,
     errorMsg: '',
     statusMsg: '',
     syncingOnline: false,
@@ -646,9 +662,13 @@ export class PanelStore {
 
   pricingDraft: PricingDraftState = emptyPricingDraft();
 
+  isShowingDetailPane(): boolean {
+    return this.activeTab === 'detail' || (this.isWideLayout && this.activeTab === 'live');
+  }
+
   getEffectivePageSize(): number {
     if (this.uiPrefs.pageSize > 0) return this.uiPrefs.pageSize;
-    return this.activeTab === 'detail' ? this.dynamicDetailRows : this.dynamicLiveRows;
+    return this.isShowingDetailPane() ? this.dynamicDetailRows : this.dynamicLiveRows;
   }
 
   needsFullSteps(snap: Snapshot | null = this.latestSnap): boolean {
@@ -953,7 +973,8 @@ export class PanelStore {
       providers: [],
       selectedProviderId: '',
       providerMenuOpen: false,
-      dirty: true,
+      dirty: false,
+      pinnedDraft: true,
       errorMsg: '',
       statusMsg: `已载入本地覆盖 ${row.modelKey}，修改后点「保存并重算」生效`,
     };
@@ -984,12 +1005,18 @@ export class PanelStore {
     rawVal: string,
   ): void {
     if (idx < 0 || idx >= this.pricingDraft.tiers.length) return;
-    const num = Number(rawVal);
-    if (!Number.isFinite(num) || num < 0) return;
     const next = this.pricingDraft.tiers.map((t) => ({ ...t }));
     if (field === 'thresholdK') {
-      next[idx].threshold = Math.max(1000, Math.round(num * 1000));
+      if (rawVal.trim() === '') {
+        next[idx].threshold = 0;
+      } else {
+        const num = Number(rawVal);
+        if (!Number.isFinite(num) || num < 0) return;
+        next[idx].threshold = Math.round(num * 1000);
+      }
     } else {
+      const num = Number(rawVal);
+      if (!Number.isFinite(num) || num < 0) return;
       next[idx][field] = num;
     }
     this.pricingDraft.tiers = next;
@@ -1078,15 +1105,48 @@ export class PanelStore {
       this.loadOverrideIntoDraft(hitOv);
       return;
     }
+    const row = (snap?.modelBreakdown || []).find(
+      (m) => m.model.toLowerCase() === cleanRaw.toLowerCase(),
+    );
+    const mp = row?.pricing;
+    if (mp) {
+      this.pricingDraft = {
+        ...this.pricingDraft,
+        modelKey: mp.source === 'local' ? mp.matchedKey : mp.suggestedKey || baseKey,
+        inputPerM: String(mp.inputPerM),
+        cacheReadPerM: String(mp.cacheReadPerM),
+        outputPerM: String(mp.outputPerM),
+        ctxK: mp.contextWindow > 0 ? String(Math.round(mp.contextWindow / 1000)) : '',
+        tiers: mp.tiers ? mp.tiers.map((t) => ({ ...t })) : [],
+        providerName: mp.providerName || '',
+        providerOfficial: Boolean(mp.providerOfficial),
+        providers: [],
+        selectedProviderId: '',
+        providerMenuOpen: false,
+        dirty: false,
+        pinnedDraft: true,
+        errorMsg: '',
+        statusMsg: `已载入 ${cleanRaw}（当前${sourceLabel(mp.source)}），修改后点「保存并重算」生效`,
+      };
+      return;
+    }
     this.pricingDraft = {
       ...this.pricingDraft,
       modelKey: baseKey,
+      inputPerM: '',
+      cacheReadPerM: '',
+      outputPerM: '',
+      ctxK: '',
+      tiers: [],
+      providerName: '',
+      providerOfficial: false,
       providers: [],
       selectedProviderId: '',
       providerMenuOpen: false,
       dirty: true,
+      pinnedDraft: true,
       errorMsg: '',
-      statusMsg: `已填入 ${baseKey}，可点「同步在线」拉取报价或手动修改后保存`,
+      statusMsg: `已填入 ${baseKey}，请先点「同步在线」拉取报价或手动填写单价后保存`,
     };
   }
 
@@ -1201,6 +1261,40 @@ export class PanelStore {
       return { ok: false, error: this.pricingDraft.errorMsg };
     }
 
+    const seenThresholds = new Set<number>();
+    const validatedTiers: PricingTier[] = [];
+    for (let i = 0; i < this.pricingDraft.tiers.length; i += 1) {
+      const t = this.pricingDraft.tiers[i];
+      if (!Number.isFinite(t.threshold) || t.threshold < 1000) {
+        this.pricingDraft.errorMsg = `第 ${i + 1} 档阶梯阈值必须为大于等于 1k 的数字`;
+        return { ok: false, error: this.pricingDraft.errorMsg };
+      }
+      if (
+        !Number.isFinite(t.inputPerM) ||
+        t.inputPerM < 0 ||
+        !Number.isFinite(t.cacheReadPerM) ||
+        t.cacheReadPerM < 0 ||
+        !Number.isFinite(t.outputPerM) ||
+        t.outputPerM < 0
+      ) {
+        this.pricingDraft.errorMsg = `第 ${i + 1} 档阶梯单价必须为非负数字`;
+        return { ok: false, error: this.pricingDraft.errorMsg };
+      }
+      const normTh = Math.round(t.threshold);
+      if (seenThresholds.has(normTh)) {
+        this.pricingDraft.errorMsg = `分段阶梯阈值 ${Math.round(normTh / 1000)}k 重复，请调整或删除多余档位`;
+        return { ok: false, error: this.pricingDraft.errorMsg };
+      }
+      seenThresholds.add(normTh);
+      validatedTiers.push({
+        threshold: normTh,
+        inputPerM: t.inputPerM,
+        cacheReadPerM: t.cacheReadPerM,
+        outputPerM: t.outputPerM,
+      });
+    }
+    validatedTiers.sort((a, b) => a.threshold - b.threshold);
+
     this.pricingDraft.errorMsg = '';
     const isSyncedRate =
       this.pricingDraft.syncedDraftRate !== null &&
@@ -1222,7 +1316,7 @@ export class PanelStore {
         customRate,
         providerName: this.pricingDraft.providerName,
         providerOfficial: this.pricingDraft.providerOfficial,
-        tiers: this.pricingDraft.tiers,
+        tiers: validatedTiers,
       },
     };
   }

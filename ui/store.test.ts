@@ -445,4 +445,136 @@ describe('pure view rendering', () => {
     assert.match(html, /trend-chart/);
     assert.doesNotMatch(html, /\stitle="/);
   });
+
+  it('loads resolved per-model pricing when clicking session model chips without leaking previous model rates', () => {
+    const store = new PanelStore();
+    const snap = makeSnapshot({
+      modelBreakdown: [
+        {
+          model: 'gemini-4-neon-high',
+          steps: 5,
+          inTok: 10000,
+          cacheTok: 20000,
+          outTok: 1000,
+          totalTok: 31000,
+          cachePct: 66.7,
+          costCny: 0.4,
+          costSharePct: 80,
+          pricing: {
+            inputPerM: 3.0,
+            cacheReadPerM: 0.15,
+            outputPerM: 15.0,
+            contextWindow: 512000,
+            tiers: [],
+            providerName: 'Google',
+            providerOfficial: true,
+            source: 'builtin',
+            matchedKey: 'gemini-4-neon',
+            suggestedKey: 'gemini-4-neon',
+          },
+        },
+        {
+          model: 'gemini-4-argon-low',
+          steps: 3,
+          inTok: 5000,
+          cacheTok: 10000,
+          outTok: 500,
+          totalTok: 15500,
+          cachePct: 66.7,
+          costCny: 0.1,
+          costSharePct: 20,
+          pricing: {
+            inputPerM: 0.3,
+            cacheReadPerM: 0.03,
+            outputPerM: 2.5,
+            contextWindow: 512000,
+            tiers: [],
+            source: 'builtin',
+            matchedKey: 'gemini-4-argon',
+            suggestedKey: 'gemini-4-argon',
+          },
+        },
+      ],
+    });
+    store.populatePricingDraft(snap);
+    assert.equal(store.pricingDraft.pinnedDraft, false);
+    store.loadModelIntoDraft('gemini-4-argon-low', snap);
+    assert.equal(store.pricingDraft.modelKey, 'gemini-4-argon');
+    assert.equal(store.pricingDraft.inputPerM, '0.3');
+    assert.equal(store.pricingDraft.outputPerM, '2.5');
+    assert.equal(store.pricingDraft.dirty, false);
+    assert.equal(store.pricingDraft.pinnedDraft, true);
+
+    store.loadOverrideIntoDraft({
+      modelKey: 'gemini-4-neon',
+      inputPerM: 3.0,
+      cacheReadPerM: 0.15,
+      outputPerM: 15.0,
+      contextWindow: 512000,
+      providerName: 'Google',
+      providerOfficial: true,
+      tiers: [],
+    });
+    assert.equal(store.pricingDraft.dirty, false);
+    assert.equal(store.pricingDraft.pinnedDraft, true);
+
+    store.populatePricingDraft(snap);
+    assert.equal(store.pricingDraft.pinnedDraft, false);
+
+    // Fallback when modelBreakdown row has no pricing: clear stale numbers instead of leaking
+    store.loadModelIntoDraft('unknown-unlisted-model', snap);
+    assert.equal(store.pricingDraft.inputPerM, '');
+    assert.equal(store.pricingDraft.outputPerM, '');
+    assert.equal(store.pricingDraft.pinnedDraft, true);
+  });
+
+  it('validates empty/duplicate tier thresholds and keeps wide stats badge & pending tooltip accurate', () => {
+    const store = new PanelStore();
+    store.populatePricingDraft(makeSnapshot());
+    store.addDraftTier();
+    store.updateDraftTier(1, 'thresholdK', '');
+    let bad = store.validateAndBuildSavePricingPayload();
+    assert.equal(bad.ok, false);
+    assert.match(bad.ok ? '' : bad.error, /1k/);
+
+    store.updateDraftTier(1, 'thresholdK', '200');
+    bad = store.validateAndBuildSavePricingPayload();
+    assert.equal(bad.ok, false);
+    assert.match(bad.ok ? '' : bad.error, /重复/);
+
+    // Wide layout uses dynamicDetailRows for page size
+    store.setWideLayout(true);
+    store.dynamicLiveRows = 5;
+    store.dynamicDetailRows = 18;
+    assert.equal(store.getEffectivePageSize(), 18);
+
+    // Stats badge count stays consistent across steps/models/today tabs under 7d range
+    store.setStatsRange('7d');
+    store.detailTab = 'steps';
+    const snap = makeSnapshot({
+      model: 'unknown',
+      steps: 0,
+      todayBreakdown: [
+        { id: 'c1', title: '今日1', costCny: 1, tokens: 1000, steps: 1, subagentCount: 0, costSharePct: 100 },
+      ],
+      periodStats: {
+        range: '7d',
+        label: '近7日',
+        costCny: 5,
+        tokens: 5000,
+        conversations: 3,
+        breakdown: [
+          { id: 'c1', title: 's1', costCny: 2, tokens: 2000, steps: 2, subagentCount: 0, costSharePct: 40 },
+          { id: 'c2', title: 's2', costCny: 2, tokens: 2000, steps: 2, subagentCount: 0, costSharePct: 40 },
+          { id: 'c3', title: 's3', costCny: 1, tokens: 1000, steps: 1, subagentCount: 0, costSharePct: 20 },
+        ],
+        dailyTrend: [{ date: '12-29', isoDate: '2026-12-29', costCny: 5, tokens: 5000, steps: 5 }],
+      },
+    });
+    const htmlSteps = renderMainContentHtml(snap, store, 0);
+    assert.match(htmlSteps, /统计\(3\)/);
+    const pendingTip = renderTipHtml('cost', snap, store);
+    assert.match(pendingTip, /等待首步模型响应/);
+    assert.doesNotMatch(pendingTip, /默认价/);
+  });
 });
