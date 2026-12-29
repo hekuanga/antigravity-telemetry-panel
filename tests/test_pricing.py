@@ -277,6 +277,30 @@ class PricingCatalogTests(unittest.TestCase):
             self.assertEqual(rate_res["rateSource"], "online")
             self.assertEqual(cat.resolve_usd_to_cny(), (6.95, "online"))
 
+            # Saving model override with customRate=False must not lock usd_to_cny_custom in pricing.local.json
+            cat.save_override({
+                "modelKey": "gemini-2.5-pro",
+                "inputPerM": 1.8,
+                "cacheReadPerM": 0.18,
+                "outputPerM": 11.0,
+                "usdToCny": 6.95,
+                "customRate": False,
+            })
+            saved_local = json.loads(user_path.read_text(encoding="utf-8"))
+            self.assertNotIn("usd_to_cny_custom", saved_local)
+            self.assertNotIn("usd_to_cny", saved_local)
+            self.assertEqual(cat.resolve_usd_to_cny(), (6.95, "online"))
+
+    def test_builtin_pricing_includes_gemini_helium_alias(self) -> None:
+        cat = pricing.PricingCatalog(
+            REPO_ROOT / "pricing.json",
+            REPO_ROOT / "__missing_online__.json",
+            user_pricing_path=REPO_ROOT / "__missing_local__.json",
+        )
+        res = cat.resolve("gemini-helium-medium")
+        self.assertEqual(res["source"], "builtin")
+        self.assertEqual(res["input_per_m"], 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

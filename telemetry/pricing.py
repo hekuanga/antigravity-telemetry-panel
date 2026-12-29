@@ -708,15 +708,26 @@ class PricingCatalog:
         """Persist custom FX rate and/or per-model pricing override to user override file under lock."""
         model_key = str(args.get("modelKey") or "").strip()
 
-        def _apply(cfg: dict[str, Any]) -> float:
+        def _apply(cfg: dict[str, Any]) -> None:
             if not isinstance(cfg.get("models"), dict):
                 cfg["models"] = {}
 
             if "usdToCny" in args and args["usdToCny"] is not None:
-                rate = float(args["usdToCny"])
-                if 0.1 <= rate <= 1000:
-                    cfg["usd_to_cny"] = round(rate, 4)
-                    cfg["usd_to_cny_custom"] = bool(args.get("customRate", True))
+                is_custom = bool(args.get("customRate", True))
+                if is_custom:
+                    rate = float(args["usdToCny"])
+                    if 0.1 <= rate <= 1000:
+                        cfg["usd_to_cny"] = round(rate, 4)
+                        cfg["usd_to_cny_custom"] = True
+                else:
+                    if self._has_separate_user_file:
+                        cfg.pop("usd_to_cny_custom", None)
+                        cfg.pop("usd_to_cny", None)
+                    else:
+                        rate = float(args["usdToCny"])
+                        if 0.1 <= rate <= 1000:
+                            cfg["usd_to_cny"] = round(rate, 4)
+                        cfg["usd_to_cny_custom"] = False
 
             if model_key:
                 existing = cfg["models"].get(model_key) if isinstance(cfg["models"].get(model_key), dict) else {}
@@ -756,11 +767,10 @@ class PricingCatalog:
                         entry["tiers"] = existing_tiers
                 cfg["models"][model_key] = entry
 
-            return float(cfg.get("usd_to_cny", DEFAULT_USD_TO_CNY))
-
         with self._lock:
-            saved_rate = self._user_cache.mutate(_apply)
+            self._user_cache.mutate(_apply)
             self._resolved_cache.clear()
+        saved_rate, _ = self.resolve_usd_to_cny()
         return {"ok": True, "modelKey": model_key, "usdToCny": saved_rate}
 
     def delete_override(self, model_key: str) -> dict[str, Any]:
