@@ -21,9 +21,15 @@
 
 ## 界面预览
 
-| 主面板（浅色模式） | 单价配置与悬停计价详卡 | 深色模式与上下文明细 |
+| 实时监控（浅色模式） | 配置页与运行自检 | 深色模式 · 模型与子代理下钻 |
 | :---: | :---: | :---: |
-| <img src="./assets/panel-overview.png" width="260" alt="主面板浅色模式" /> | <img src="./assets/panel-pricing-hover.png" width="260" alt="单价配置与悬停详卡" /> | <img src="./assets/panel-dark.png" width="260" alt="深色模式与上下文明细" /> |
+| <img src="./assets/panel-overview.png" width="260" alt="实时监控浅色模式" /> | <img src="./assets/panel-pricing-hover.png" width="260" alt="配置页与运行自检" /> | <img src="./assets/panel-dark.png" width="260" alt="深色模式模型与子代理下钻" /> |
+
+**宽屏双栏看板（左侧整页视图 `>= 920px`）**
+
+<p align="center">
+  <img src="./assets/panel-wide.png" width="820" alt="宽屏双栏看板与7日费用趋势" />
+</p>
 
 ---
 
