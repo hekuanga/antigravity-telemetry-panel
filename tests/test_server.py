@@ -99,6 +99,19 @@ class ServerRpcDispatchTests(unittest.TestCase):
                 })
                 self.assertTrue(pricing_res[0]["result"]["structuredContent"]["ok"])
 
+                reset_res = self._dispatch({
+                    "jsonrpc": "2.0",
+                    "id": 155,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reset_model_pricing",
+                        "arguments": {"modelKey": "gpt-test", "resetCustomRate": True},
+                    },
+                })
+                reset_sc = reset_res[0]["result"]["structuredContent"]
+                self.assertTrue(reset_sc["deleted"])
+                self.assertTrue(reset_sc["rateReset"])
+
                 snap_res = self._dispatch({
                     "jsonrpc": "2.0",
                     "id": 16,

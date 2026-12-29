@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,14 +21,22 @@ from telemetry.store import DEFAULT_REFRESH_MS, SettingsStore, TelemetryStore  #
 
 HTML_PATH = Path(os.environ.get("TELEMETRY_PANEL_HTML") or (PLUGIN_ROOT / "panel.html"))
 PRICING_PATH = PLUGIN_ROOT / "pricing.json"
+USER_PRICING_PATH = PLUGIN_ROOT / "pricing.local.json"
 ONLINE_PRICING_PATH = PLUGIN_ROOT / "online_prices.json"
 SETTINGS_PATH = PLUGIN_ROOT / "settings.json"
 APP_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity"))
 APP_URI = "ui://telemetry/panel.html"
 
-PRICING_CATALOG = PricingCatalog(PRICING_PATH, ONLINE_PRICING_PATH)
+PRICING_CATALOG = PricingCatalog(
+    PRICING_PATH,
+    ONLINE_PRICING_PATH,
+    user_pricing_path=USER_PRICING_PATH,
+)
 SETTINGS_STORE = SettingsStore(SETTINGS_PATH)
 TELEMETRY_STORE = TelemetryStore(APP_DATA_DIR, PRICING_CATALOG, SETTINGS_STORE)
+
+_STDOUT_LOCK = threading.Lock()
+_ASYNC_TOOLS = {"sync_online_pricing"}
 
 TOOLS = [
     {
@@ -86,7 +95,7 @@ TOOLS = [
     {
         "name": "set_ui_preferences",
         "title": "保存界面个性化布局与预设",
-        "description": "供用量监控面板持久化预设模板、模块顺序、显隐与信息密度设置。",
+        "description": "供用量监控面板持久化预设模板、模块顺序、显隐、子代理合并与预算提醒设置。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -98,6 +107,9 @@ TOOLS = [
                 "recordCols": {"type": "string"},
                 "cardStyle": {"type": "string"},
                 "pageSize": {"type": "integer"},
+                "includeSubagents": {"type": "boolean"},
+                "dailyBudgetCny": {"type": "number"},
+                "turnBudgetCny": {"type": "number"},
             },
         },
         "_meta": {
@@ -107,7 +119,7 @@ TOOLS = [
     {
         "name": "save_model_pricing",
         "title": "保存模型单价与汇率",
-        "description": "供用量监控面板保存当前模型的自定义单价与汇率到 pricing.json。",
+        "description": "供用量监控面板保存当前模型的自定义单价与汇率到 pricing.local.json。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -121,6 +133,21 @@ TOOLS = [
                 "providerName": {"type": "string"},
                 "providerOfficial": {"type": "boolean"},
                 "tiers": {"type": "array"},
+            },
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+    {
+        "name": "reset_model_pricing",
+        "title": "恢复模型默认单价或自动实时汇率",
+        "description": "供用量监控面板删除本地自定义模型覆盖或恢复自动实时汇率。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "modelKey": {"type": "string"},
+                "resetCustomRate": {"type": "boolean"},
             },
         },
         "_meta": {
@@ -154,9 +181,10 @@ RESOURCES = [
 
 
 def send_msg(obj: dict[str, Any]) -> None:
-    line = json.dumps(obj, ensure_ascii=True) + "\n"
-    sys.stdout.buffer.write(line.encode("utf-8"))
-    sys.stdout.buffer.flush()
+    line = (json.dumps(obj, ensure_ascii=True) + "\n").encode("utf-8")
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
 
 
 def _tool_ok_payload(req_id: Any, text: str, structured: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +277,18 @@ def handle_request(
             res_obj = PRICING_CATALOG.save_override(args)
             emit(_tool_ok_payload(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj))
             return
+        if name == "reset_model_pricing":
+            out: dict[str, Any] = {"ok": True}
+            mk = str(args.get("modelKey") or "").strip()
+            if mk:
+                out.update(PRICING_CATALOG.delete_override(mk))
+            if args.get("resetCustomRate"):
+                rate_res = PRICING_CATALOG.reset_custom_rate()
+                out["usdToCny"] = rate_res["usdToCny"]
+                out["rateSource"] = rate_res["rateSource"]
+                out["rateReset"] = True
+            emit(_tool_ok_payload(req_id, json.dumps(out, ensure_ascii=True), out))
+            return
         if name == "sync_online_pricing":
             res_obj = PRICING_CATALOG.sync_online(str(args.get("modelKey") or ""))
             emit(_tool_ok_payload(req_id, json.dumps(res_obj, ensure_ascii=True), res_obj))
@@ -282,6 +322,18 @@ def handle_request(
     })
 
 
+def _dispatch_safe(msg: dict[str, Any]) -> None:
+    try:
+        handle_request(msg)
+    except Exception as exc:
+        if isinstance(msg, dict) and msg.get("id") is not None:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32603, "message": str(exc)},
+            })
+
+
 def main() -> None:
     for raw_line in sys.stdin.buffer:
         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -291,15 +343,15 @@ def main() -> None:
             msg = json.loads(line)
         except Exception:
             continue
-        try:
-            handle_request(msg)
-        except Exception as exc:
-            if isinstance(msg, dict) and msg.get("id") is not None:
-                send_msg({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "error": {"code": -32603, "message": str(exc)},
-                })
+        if (
+            isinstance(msg, dict)
+            and msg.get("method") == "tools/call"
+            and (msg.get("params") or {}).get("name") in _ASYNC_TOOLS
+        ):
+            t = threading.Thread(target=_dispatch_safe, args=(msg,), daemon=True)
+            t.start()
+        else:
+            _dispatch_safe(msg)
 
 
 if __name__ == "__main__":
