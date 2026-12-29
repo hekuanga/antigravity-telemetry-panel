@@ -65,6 +65,68 @@ class JsonAndTranscriptCacheTests(unittest.TestCase):
             paths[-1].write_text(json.dumps({"step": 99}) + "\n\n{bad json\n", encoding="utf-8")
             self.assertEqual(timing.read_transcript(paths[-1]), [{"step": 99}])
 
+    def test_transcript_incremental_append_and_same_second_tool_latency(self) -> None:
+        with timing._TRANSCRIPT_LOCK:
+            timing._TRANSCRIPT_CACHE.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tx = root / "growing.jsonl"
+            tx.write_text(
+                json.dumps({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "step_index": 0,
+                    "created_at": "2026-12-14T10:00:00Z",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            first = timing.read_transcript(tx)
+            self.assertEqual(len(first), 1)
+
+            # Append two lines without modifying earlier bytes -> incremental path
+            with tx.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "status": "DONE",
+                    "tool_calls": [{"name": "read_file"}],
+                    "output_tokens": 200,
+                    "created_at": "2026-12-14T10:00:01Z",
+                }) + "\n")
+                fp.write(json.dumps({
+                    "type": "GENERIC",
+                    "step_index": 2,
+                    "status": "DONE",
+                    "created_at": "2026-12-14T10:00:01Z",
+                }) + "\n")
+            grown = timing.read_transcript(tx)
+            self.assertEqual(len(grown), 3)
+            self.assertEqual(grown[1]["output_tokens"], 200)
+
+            # Same-second tool step uses float hook duration (not 0.2s spike)
+            conv_dir = root / "conv_same_sec"
+            u_ts = timing.parse_iso_ts("2026-12-14T10:00:00Z")
+            assert u_ts is not None
+            timing.handle_pre_invocation(
+                {
+                    "conversationId": "conv_same_sec",
+                    "artifactDirectoryPath": str(conv_dir),
+                    "transcriptPath": str(tx),
+                    "invocationNum": 0,
+                },
+                now=u_ts + 0.1,
+            )
+            timing.handle_post_invocation(
+                {
+                    "conversationId": "conv_same_sec",
+                    "artifactDirectoryPath": str(conv_dir),
+                    "transcriptPath": str(tx),
+                },
+                now=u_ts + 1.3,
+            )
+            state = timing.load_json_safe(conv_dir / "scratch" / ".telemetry_state.json", {})
+            self.assertAlmostEqual(state["turn_model_s"], 1.2, places=3)
+
 
 class HookLifecycleAndMetricsTests(unittest.TestCase):
     def test_multi_step_turn_and_background_wakeup(self) -> None:

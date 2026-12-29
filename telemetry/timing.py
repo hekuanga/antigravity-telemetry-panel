@@ -14,8 +14,11 @@ from typing import Any, Callable
 
 _ISO_SUBSEC_RE = re.compile(r"(\.\d{6})\d+")
 _TRANSCRIPT_LOCK = threading.Lock()
-_TRANSCRIPT_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+# Cache entry: (mtime_ns, size, byte_offset, head_bytes, tail_bytes, entries)
+_TRANSCRIPT_CACHE: dict[str, tuple[int, int, int, bytes, bytes, list[dict[str, Any]]]] = {}
 _MAX_TRANSCRIPT_CACHE = 8
+_HEAD_FINGERPRINT_LEN = 64
+_TAIL_FINGERPRINT_LEN = 16
 
 
 def file_sig(path: Path | str, rev: int = 0) -> tuple[int, int, int]:
@@ -135,12 +138,43 @@ def get_cached_transcript(path: Path | str, mtime_ns: int, size: int) -> list[di
     with _TRANSCRIPT_LOCK:
         cached = _TRANSCRIPT_CACHE.get(key)
         if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-            return cached[2]
+            return cached[5]
     return None
 
 
+def _parse_jsonl_bytes(raw_bytes: bytes) -> tuple[list[dict[str, Any]], int]:
+    """Parse JSONL lines from raw UTF-8 bytes and return `(entries, safe_incremental_offset)`."""
+    loads = json.loads
+    entries: list[dict[str, Any]] = []
+    consumed = 0
+    pos = 0
+    total = len(raw_bytes)
+    has_unterminated_entry = False
+    while pos < total:
+        nl = raw_bytes.find(b"\n", pos)
+        if nl == -1:
+            tail = raw_bytes[pos:].strip()
+            if tail:
+                try:
+                    entries.append(loads(tail.decode("utf-8", errors="replace")))
+                    has_unterminated_entry = True
+                except Exception:
+                    pass
+            break
+        line_bytes = raw_bytes[pos:nl].strip()
+        pos = nl + 1
+        consumed = pos
+        if not line_bytes:
+            continue
+        try:
+            entries.append(loads(line_bytes.decode("utf-8", errors="replace")))
+        except Exception:
+            continue
+    return entries, (0 if has_unterminated_entry else consumed)
+
+
 def read_transcript(path: Path | str, *, cache: bool = True) -> list[dict[str, Any]]:
-    """Read a JSONL transcript file safely, with optional bounded `(mtime_ns, size)` LRU caching."""
+    """Read a JSONL transcript file safely, with incremental append-only LRU caching."""
     target = Path(path)
     try:
         st = target.stat()
@@ -150,28 +184,62 @@ def read_transcript(path: Path | str, *, cache: bool = True) -> list[dict[str, A
     mtime_ns = int(st.st_mtime_ns)
     size = int(st.st_size)
 
+    prev_cached: tuple[int, int, int, bytes, bytes, list[dict[str, Any]]] | None = None
     if cache:
         with _TRANSCRIPT_LOCK:
             cached = _TRANSCRIPT_CACHE.get(key)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-                _TRANSCRIPT_CACHE.pop(key, None)
-                _TRANSCRIPT_CACHE[key] = cached
-                return cached[2]
+            if cached is not None:
+                if cached[0] == mtime_ns and cached[1] == size:
+                    _TRANSCRIPT_CACHE.pop(key, None)
+                    _TRANSCRIPT_CACHE[key] = cached
+                    return cached[5]
+                prev_cached = cached
 
-    out: list[dict[str, Any]] = []
-    try:
-        with target.open("r", encoding="utf-8", errors="replace") as fp:
-            loads = json.loads
-            for line in fp:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(loads(line))
-                except Exception:
-                    continue
-    except Exception:
-        return []
+    out: list[dict[str, Any]] | None = None
+    new_offset = 0
+    head_bytes = b""
+    tail_bytes = b""
+
+    # Fast incremental path when file only grew and prefix/tail fingerprints still match.
+    if (
+        cache
+        and prev_cached is not None
+        and prev_cached[2] > 0
+        and size > prev_cached[1]
+        and size >= prev_cached[2]
+    ):
+        prev_offset = prev_cached[2]
+        prev_head = prev_cached[3]
+        prev_tail = prev_cached[4]
+        try:
+            with target.open("rb") as fp:
+                cur_head = fp.read(len(prev_head))
+                tail_start = max(0, prev_offset - len(prev_tail))
+                fp.seek(tail_start)
+                cur_tail = fp.read(prev_offset - tail_start)
+                if cur_head == prev_head and cur_tail == prev_tail:
+                    delta_raw = fp.read()
+                    delta_entries, delta_consumed = _parse_jsonl_bytes(delta_raw)
+                    out = prev_cached[5] + delta_entries
+                    new_offset = prev_offset + delta_consumed
+                    head_bytes = prev_head
+                    if new_offset > 0:
+                        t_start = max(0, new_offset - _TAIL_FINGERPRINT_LEN)
+                        fp.seek(t_start)
+                        tail_bytes = fp.read(new_offset - t_start)
+        except Exception:
+            out = None
+
+    if out is None:
+        try:
+            raw_all = target.read_bytes()
+        except Exception:
+            return []
+        out, new_offset = _parse_jsonl_bytes(raw_all)
+        head_bytes = raw_all[:_HEAD_FINGERPRINT_LEN]
+        if new_offset > 0:
+            t_start = max(0, new_offset - _TAIL_FINGERPRINT_LEN)
+            tail_bytes = raw_all[t_start:new_offset]
 
     if cache:
         with _TRANSCRIPT_LOCK:
@@ -180,7 +248,7 @@ def read_transcript(path: Path | str, *, cache: bool = True) -> list[dict[str, A
             elif len(_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
                 oldest = next(iter(_TRANSCRIPT_CACHE))
                 _TRANSCRIPT_CACHE.pop(oldest, None)
-            _TRANSCRIPT_CACHE[key] = (mtime_ns, size, out)
+            _TRANSCRIPT_CACHE[key] = (mtime_ns, size, new_offset, head_bytes, tail_bytes, out)
     return out
 
 
@@ -278,6 +346,7 @@ def handle_post_invocation(
     already_counted = state.get("last_counted_step_idx") == planner_step_idx
 
     step_model_s = 0.0
+    inv_elapsed = (ts_now - inv_start_ts) if (inv_start_ts > 0 and ts_now >= inv_start_ts) else None
     if belongs_to_turn and not already_counted:
         if has_tool_calls:
             p_ts = parse_iso_ts(last_planner.get("created_at"))
@@ -286,15 +355,27 @@ def handle_post_invocation(
                 if last_idx + 1 < len(entries)
                 else None
             )
-            if p_ts is not None and next_ts is not None and next_ts >= p_ts:
-                step_model_s = max(next_ts - p_ts, 0.2)
-            elif inv_start_ts > 0 and ts_now >= inv_start_ts:
-                step_model_s = max(ts_now - inv_start_ts, 0.1)
+            if next_ts is not None and p_ts is not None and next_ts >= p_ts:
+                # Transcript timestamps are integer-second precision. When `next_ts == p_ts`, avoid
+                # clamping to 0.2s (which causes artificial tok/s spikes); prefer float hook bounds.
+                if next_ts > p_ts:
+                    if inv_start_ts > 0 and p_ts <= inv_start_ts < next_ts:
+                        est = next_ts - inv_start_ts
+                    else:
+                        est = next_ts - p_ts
+                    step_model_s = min(est, inv_elapsed) if inv_elapsed is not None else est
+                elif inv_elapsed is not None:
+                    step_model_s = inv_elapsed if inv_elapsed <= 3.0 else 0.5
+                else:
+                    step_model_s = 0.5
+                step_model_s = max(step_model_s, 0.2)
+            elif inv_elapsed is not None:
+                step_model_s = max(inv_elapsed, 0.1)
             elif p_ts is not None and ts_now >= p_ts:
                 step_model_s = max(ts_now - p_ts, 0.1)
         else:
-            if inv_start_ts > 0 and ts_now >= inv_start_ts:
-                step_model_s = max(ts_now - inv_start_ts, 0.1)
+            if inv_elapsed is not None:
+                step_model_s = max(inv_elapsed, 0.1)
             else:
                 p_ts = parse_iso_ts(last_planner.get("created_at"))
                 if p_ts is not None and ts_now >= p_ts:
