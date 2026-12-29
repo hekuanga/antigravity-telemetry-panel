@@ -203,6 +203,69 @@ class TelemetryStoreTests(unittest.TestCase):
             })
             snap_updated = store.collect_snapshot()
             self.assertAlmostEqual(snap_updated["todayCostCny"], 8.4, places=3)
+            # Subagent should be excluded from top-level dropdown list and included in todayBreakdown
+            self.assertNotIn("conv_sub", [c["id"] for c in snap_updated["conversations"]])
+            self.assertGreaterEqual(len(snap_updated["todayBreakdown"]), 1)
+            self.assertEqual(snap_updated["todayBreakdown"][0]["id"], "conv_main")
+
+    def test_subagent_rollup_and_checkpoint_context_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = PricingCatalog(root / "pricing.json", root / "online.json")
+            settings = SettingsStore(root / "settings.json")
+            cat.save_override({
+                "usdToCny": 10.0,
+                "customRate": True,
+                "modelKey": "gemini-test",
+                "inputPerM": 1.0,
+                "cacheReadPerM": 0.1,
+                "outputPerM": 10.0,
+                "contextWindow": 200_000,
+            })
+
+            now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            brain = root / "brain"
+            for cid in ("parent_1", "child_1"):
+                (brain / cid / ".system_generated" / "logs").mkdir(parents=True)
+
+            # Parent had 150k prompt then ran /compact CHECKPOINT outputting 8k summary
+            (brain / "parent_1" / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "父会话", "created_at": now_utc}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 100_000, "cache_read_tokens": 50_000, "output_tokens": 1_000, "status": "DONE", "created_at": now_utc}),
+                    json.dumps({"type": "CHECKPOINT", "model": "gemini-test", "input_tokens": 10_000, "cache_read_tokens": 140_000, "output_tokens": 8_000, "status": "DONE", "created_at": now_utc}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            # Child subagent spent 100k output tokens ($1.00 = ¥10.0)
+            (brain / "child_1" / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 100_000, "status": "DONE", "created_at": now_utc}) + "\n",
+                encoding="utf-8",
+            )
+            self._init_db(
+                root / "conversation_summaries.db",
+                [
+                    ("parent_1", "父会话", "CASCADE_RUN_STATUS_IDLE", 0, now_utc, 0, 0, ""),
+                    ("child_1", "子代理", "CASCADE_RUN_STATUS_IDLE", 0, now_utc, -1, 1, "parent_1"),
+                ],
+            )
+            store = TelemetryStore(root, cat, settings)
+            snap = store.collect_snapshot("parent_1")
+            # /compact CHECKPOINT resets displayed context to compacted output (8k / 200k = 4.0%)
+            self.assertTrue(snap["ctxCompacted"])
+            self.assertEqual(snap["ctxUsedTokens"], 8_000)
+            self.assertAlmostEqual(snap["ctxPct"], 4.0, places=1)
+            # Subagent cost (¥10.0) rolled into parent sessionCostCny by default
+            self.assertEqual(snap["subagentCount"], 1)
+            self.assertAlmostEqual(snap["subagentCostCny"], 10.0, places=3)
+            self.assertAlmostEqual(snap["sessionCostCny"], snap["mainSessionCostCny"] + 10.0, places=3)
+
+            # Disabling includeSubagents excludes child from sessionCostCny while keeping subagentCostCny visible
+            settings.update_ui_preferences({"includeSubagents": False, "dailyBudgetCny": 25.5})
+            snap_main_only = store.collect_snapshot("parent_1")
+            self.assertAlmostEqual(snap_main_only["sessionCostCny"], snap_main_only["mainSessionCostCny"], places=3)
+            self.assertAlmostEqual(snap_main_only["subagentCostCny"], 10.0, places=3)
+            self.assertEqual(snap_main_only["uiPreferences"]["dailyBudgetCny"], 25.5)
 
 
 if __name__ == "__main__":
