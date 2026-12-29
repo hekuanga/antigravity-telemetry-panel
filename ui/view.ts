@@ -3,6 +3,7 @@ import {
   MIN_INTERVAL_S,
   MODULE_META,
   PanelStore,
+  budgetLevel,
   esc,
   fmtCny,
   fmtDur,
@@ -16,7 +17,7 @@ import {
   rateSourceLabel,
   sourceLabel,
 } from './store.ts';
-import type { PricingTier, ProviderOption, Snapshot } from './store.ts';
+import type { LocalOverrideRow, PricingTier, ProviderOption, Snapshot } from './store.ts';
 
 export function renderShellHtml(refreshIntervalMs: number): string {
   return `
@@ -54,12 +55,13 @@ export function renderShellHtml(refreshIntervalMs: number): string {
         <div class="sub-label">模块显隐与顺序（仅控制「实时」首屏，明细页始终全量可查）</div>
         <div id="moduleOrderList" class="mod-list"></div>
 
-        <div class="sub-label">信息密度微调</div>
+        <div class="sub-label">信息密度与统计口径</div>
         <div class="density-grid">
           <label class="check-chip"><input id="optPriceSub" type="checkbox" /><span>常驻单价摘要</span></label>
           <label class="check-chip"><input id="optTokenSplit" type="checkbox" /><span>常驻 Token 拆解</span></label>
           <label class="check-chip"><input id="optFullCols" type="checkbox" /><span>首屏显示全 5 列</span></label>
           <label class="check-chip"><input id="optCardBorder" type="checkbox" /><span>独立卡片边框</span></label>
+          <label class="check-chip span-2" data-tip="optSubagents"><input id="optIncludeSubagents" type="checkbox" checked /><span>合并子代理（Subagent）消耗到主会话</span></label>
         </div>
       </div>
 
@@ -81,6 +83,24 @@ export function renderShellHtml(refreshIntervalMs: number): string {
         </div>
       </div>
 
+      <div class="settings-card settings-compact-row">
+        <label class="compact-kv" data-tip="budgetDaily">
+          <span>今日预警</span>
+          <div class="interval-box">
+            <span>¥</span>
+            <input id="dailyBudgetInput" class="budget-input" type="number" min="0" max="100000" step="1" placeholder="关闭" aria-label="今日费用预警阈值人民币" />
+          </div>
+        </label>
+        <div class="compact-sep" aria-hidden="true"></div>
+        <label class="compact-kv" data-tip="budgetTurn">
+          <span>单轮预警</span>
+          <div class="interval-box">
+            <span>¥</span>
+            <input id="turnBudgetInput" class="budget-input" type="number" min="0" max="100000" step="0.5" placeholder="关闭" aria-label="单次任务费用预警阈值人民币" />
+          </div>
+        </label>
+      </div>
+
       <div class="settings-card">
         <div class="drawer-head">
           <span class="drawer-title-wrap">模型单价、供应商与汇率（$/1M tok）<span id="draftBadge" class="draft-badge hidden">未保存</span></span>
@@ -92,7 +112,10 @@ export function renderShellHtml(refreshIntervalMs: number): string {
             <input id="pModelKey" type="text" placeholder="如 gemini-4-neon" />
           </label>
           <label class="f-sm">
-            <span id="pRateLabel" class="tip-target" data-tip="fx">汇率 ¥/$</span>
+            <span class="rate-label-row">
+              <span id="pRateLabel" class="tip-target" data-tip="fx">汇率 ¥/$</span>
+              <button id="resetFxBtn" type="button" class="inline-reset hidden" data-tip="btnResetFx">自动</button>
+            </span>
             <input id="pRate" type="number" step="0.0001" min="0.1" />
           </label>
         </div>
@@ -123,14 +146,20 @@ export function renderShellHtml(refreshIntervalMs: number): string {
             <input id="pCtxK" type="number" step="1" min="1" />
           </label>
         </div>
-        <div id="tierSummaryLine" class="tier-summary-line">分段阶梯：无</div>
+        <div class="tier-head-row">
+          <div id="tierSummaryLine" class="tier-summary-line">分段阶梯：无</div>
+          <button id="toggleTierEditBtn" type="button" class="inline-reset" data-tip="btnEditTiers">编辑阶梯</button>
+        </div>
+        <div id="tierEditor" class="tier-editor hidden"></div>
         <div id="pricingError" class="drawer-error hidden" role="alert"></div>
         <div class="drawer-actions">
           <button id="syncOnlineBtn" type="button" data-tip="btnSync">同步在线</button>
           <button id="revertPricingBtn" type="button" data-tip="btnRevert" disabled>撤销</button>
+          <button id="deleteOverrideBtn" type="button" class="danger-btn hidden" data-tip="btnDeleteOverride">删覆盖</button>
           <button id="savePricingBtn" type="button" class="primary-btn">保存并重算</button>
         </div>
         <div id="pricingStatus" class="drawer-status tip-target" data-tip="fx"></div>
+        <div id="localOverridesWrap" class="overrides-wrap hidden"></div>
       </div>
     </section>
 
@@ -196,6 +225,48 @@ export function formatTierSummaryText(tiers: PricingTier[]): { text: string; has
   return { text: `分段阶梯：${desc}`, hasTier: true };
 }
 
+export function renderTierEditorHtml(tiers: PricingTier[]): string {
+  const rows = tiers
+    .map(
+      (t, idx) => `
+      <div class="tier-row" data-tier-idx="${idx}">
+        <label><span>阈值(k)</span><input type="number" min="1" step="10" data-tier-field="thresholdK" data-tier-idx="${idx}" value="${Math.round(t.threshold / 1000)}" /></label>
+        <label><span>输入</span><input type="number" min="0" step="0.01" data-tier-field="inputPerM" data-tier-idx="${idx}" value="${t.inputPerM}" /></label>
+        <label><span>缓存</span><input type="number" min="0" step="0.005" data-tier-field="cacheReadPerM" data-tier-idx="${idx}" value="${t.cacheReadPerM}" /></label>
+        <label><span>输出</span><input type="number" min="0" step="0.05" data-tier-field="outputPerM" data-tier-idx="${idx}" value="${t.outputPerM}" /></label>
+        <button type="button" class="tier-del-btn" data-tier-del="${idx}" aria-label="删除阶梯">×</button>
+      </div>`,
+    )
+    .join('');
+  return `
+    ${rows || '<div class="tier-empty">暂无分段阶梯，点下方按钮添加（例如 &gt;200k 长上下文加价）</div>'}
+    <button type="button" class="tier-add-btn" data-tier-add="1">+ 添加分段阶梯</button>
+  `;
+}
+
+export function renderLocalOverridesHtml(overrides: LocalOverrideRow[], activeKey: string): string {
+  if (overrides.length === 0) return '';
+  const items = overrides
+    .map((ov) => {
+      const isCur = ov.modelKey.toLowerCase() === activeKey.trim().toLowerCase();
+      const tierTag = ov.tiers.length > 0 ? `<span class="ov-tier">${ov.tiers.length}档</span>` : '';
+      return `
+        <div class="ov-item${isCur ? ' active' : ''}">
+          <button type="button" class="ov-main" data-ov-edit="${esc(ov.modelKey)}" data-tip="ovEdit">
+            <span class="mono ov-key">${esc(ov.modelKey)}${tierTag}</span>
+            <span class="mono ov-price">$${fmtUsdShort(ov.inputPerM)}/$${fmtUsdShort(ov.cacheReadPerM)}/$${fmtUsdShort(ov.outputPerM)}</span>
+          </button>
+          <button type="button" class="ov-del" data-ov-del="${esc(ov.modelKey)}" data-tip="btnDeleteOverride" aria-label="删除 ${esc(ov.modelKey)}">×</button>
+        </div>
+      `;
+    })
+    .join('');
+  return `
+    <div class="ov-head">已保存本地覆盖 (${overrides.length}) · 存于 pricing.local.json</div>
+    <div class="ov-list">${items}</div>
+  `;
+}
+
 export function formatPricingStatusText(statusMsg: string, snap: Snapshot | null): string {
   if (statusMsg) return statusMsg;
   const om = snap?.onlinePricingMeta;
@@ -241,6 +312,16 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
     const provRow = ap.providerName
       ? `<div class="tip-row"><span>计价供应商</span><span class="prov-left">${officialBadgeHtml}<span>${esc(ap.providerName)}</span></span></div>`
       : '';
+    const turnSubRow =
+      (snap.turnSubagentCount ?? 0) > 0
+        ? `<div class="tip-sep"></div>
+           <div class="tip-row"><span>本轮主会话</span><span class="mono">${fmtCny(snap.mainTurnCostCny ?? 0)}</span></div>
+           <div class="tip-row"><span>本轮子代理 (${snap.turnSubagentCount})</span><span class="mono">${fmtCny(snap.turnSubagentCostCny ?? 0)}${store.uiPrefs.includeSubagents ? '（已并入）' : '（未并入）'}</span></div>`
+        : '';
+    const turnBudgetRow =
+      store.uiPrefs.turnBudgetCny > 0
+        ? `<div class="tip-row"><span>单轮预警线</span><span class="mono">${fmtCny(snap.turnCostCny ?? 0)} / ${fmtCny(store.uiPrefs.turnBudgetCny)}</span></div>`
+        : '';
     return `
       <div class="tip-title">实时计价详情 · ${esc(sourceLabel(ap.source))}${activeTierLabel}</div>
       <div class="tip-row"><span>命中规则</span><span class="mono">${esc(ap.matchedKey)}</span></div>
@@ -249,8 +330,10 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
       <div class="tip-row"><span>缓存读取</span><span class="mono">$${fmtUsdShort(ap.cacheReadPerM)} (¥${(ap.cacheReadPerM * rate).toFixed(2)}) / 1M</span></div>
       <div class="tip-row"><span>输出单价</span><span class="mono">$${fmtUsdShort(ap.outputPerM)} (¥${(ap.outputPerM * rate).toFixed(2)}) / 1M</span></div>
       ${tierRowsHtml}
+      ${turnSubRow}
       <div class="tip-sep"></div>
       <div class="tip-row"><span>换算汇率（${esc(rateSourceLabel(snap.rateSource))}）</span><span class="mono">1 USD = ${rate} CNY</span></div>
+      ${turnBudgetRow}
     `;
   }
 
@@ -291,11 +374,15 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
         tierCtxRow = `<div class="tip-sep"></div><div class="tip-row"><span>距下一阶梯 (&gt;${fmtTok(nextTier.threshold)})</span><span class="mono">还剩 ${fmtTok(Math.max(0, nextTier.threshold - ctxUsed))} tok</span></div>`;
       }
     }
+    const compactRow = snap.ctxCompacted
+      ? `<div class="tip-sep"></div><div class="tip-row"><span>状态</span><span class="mono">刚完成上下文压缩，下轮生效精确占用</span></div>`
+      : '';
     return `
       <div class="tip-title">上下文窗口明细</div>
       <div class="tip-row"><span>当前占用</span><span class="mono">${fmtNum(ctxUsed)} tok (${(snap.ctxPct ?? 0).toFixed(1)}%)</span></div>
       <div class="tip-row"><span>剩余可用</span><span class="mono">${ctxWin > 0 ? `${fmtNum(ctxRemain)} tok` : '--'}</span></div>
       <div class="tip-row"><span>窗口上限</span><span class="mono">${ctxWin > 0 ? `${fmtNum(ctxWin)} tok` : '--'}</span></div>
+      ${compactRow}
       ${tierCtxRow}
     `;
   }
@@ -304,12 +391,20 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
     const turns = Math.max(snap.turns ?? 1, 1);
     const steps = Math.max(snap.steps ?? 1, 1);
     const sessCost = snap.sessionCostCny ?? 0;
+    const subRows =
+      (snap.subagentCount ?? 0) > 0
+        ? `<div class="tip-sep"></div>
+           <div class="tip-row"><span>主会话费用</span><span class="mono">${fmtCny(snap.mainSessionCostCny ?? 0)}</span></div>
+           <div class="tip-row"><span>子代理 (${snap.subagentCount}个·${snap.subagentSteps ?? 0}步)</span><span class="mono">${fmtCny(snap.subagentCostCny ?? 0)} · ${fmtTok(snap.subagentTokens ?? 0)}</span></div>
+           <div class="tip-row"><span>口径</span><span>${store.uiPrefs.includeSubagents ? '已合并到主会话总额' : '仅统计主会话（可在配置开启合并）'}</span></div>`
+        : '';
     return `
       <div class="tip-title">当前会话累计明细</div>
       <div class="tip-row"><span>轮次与步数</span><span class="mono">${snap.turns ?? 0} 轮 · ${snap.steps ?? 0} 步</span></div>
       <div class="tip-row"><span>未命中输入</span><span class="mono">${fmtNum(snap.totalIn ?? 0)} tok</span></div>
       <div class="tip-row"><span>缓存命中读取</span><span class="mono">${fmtNum(snap.totalCache ?? 0)} tok</span></div>
       <div class="tip-row"><span>模型输出</span><span class="mono">${fmtNum(snap.totalOut ?? 0)} tok</span></div>
+      ${subRows}
       <div class="tip-sep"></div>
       <div class="tip-row"><span>平均每轮 / 每步</span><span class="mono">${fmtCny(sessCost / turns)} / ${fmtCny(sessCost / steps)}</span></div>
     `;
@@ -318,12 +413,17 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
   if (key === 'today') {
     const todayConvs = Math.max(snap.todayConversations ?? 1, 1);
     const todayCost = snap.todayCostCny ?? 0;
+    const budgetRow =
+      store.uiPrefs.dailyBudgetCny > 0
+        ? `<div class="tip-sep"></div><div class="tip-row"><span>今日预算进度</span><span class="mono">${fmtCny(todayCost)} / ${fmtCny(store.uiPrefs.dailyBudgetCny)} (${Math.round((todayCost / store.uiPrefs.dailyBudgetCny) * 100)}%)</span></div>`
+        : '';
     return `
       <div class="tip-title">今日全部会话（今日 00:00 起）</div>
       <div class="tip-row"><span>今日活跃会话</span><span class="mono">${snap.todayConversations ?? 0} 个</span></div>
       <div class="tip-row"><span>今日总费用</span><span class="mono">${fmtCny(todayCost)}</span></div>
       <div class="tip-row"><span>今日总 Token</span><span class="mono">${fmtNum(snap.todayTokens ?? 0)}</span></div>
       <div class="tip-row"><span>单会话均摊</span><span class="mono">${fmtCny(todayCost / todayConvs)}</span></div>
+      ${budgetRow}
     `;
   }
 
@@ -347,7 +447,7 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
       <div class="tip-row"><span>公开价格库</span><span class="mono">${om && om.count > 0 ? `${esc(om.provider)} · ${om.count} 模型` : '未缓存'}</span></div>
       <div class="tip-row"><span>最近同步</span><span class="mono">${esc(fxSyncTime)}</span></div>
       <div class="tip-sep"></div>
-      <div class="tip-row"><span>优先级</span><span>本地配置 &gt; 在线公开价 &gt; 默认价</span></div>
+      <div class="tip-row"><span>优先级</span><span>本地覆盖 &gt; 在线公开价 &gt; 内置价 &gt; 默认价</span></div>
     `;
   }
 
@@ -379,6 +479,30 @@ export function renderTipHtml(key: string, snap: Snapshot, store: PanelStore): s
   if (key === 'btnSync') return `<div class="tip-mini">拉取最新公开模型价与实时汇率并预填到输入框（保存才覆盖）</div>`;
   if (key === 'btnOnlyTurn') return `<div class="tip-mini">${store.onlyCurrentTurn ? '当前仅看本次任务，点击查看本会话全部调用' : '点击只筛选本次任务的调用（左侧蓝条标识）'}</div>`;
   if (key === 'pageJump') return `<div class="tip-mini">输入页码后按回车或失焦快速跳转</div>`;
+  if (key === 'connErr') return `<div class="tip-mini">连续 ${store.consecutiveErrors} 次拉取数据失败，点击立即重试（如刚改代码请先刷新 MCP Server）</div>`;
+  if (key === 'btnResetFx') return `<div class="tip-mini">清除手动自定义汇率，恢复每 24h 自动同步实时汇率</div>`;
+  if (key === 'btnEditTiers') return `<div class="tip-mini">展开或收起分段阶梯计费编辑（如 &gt;200k 长上下文加价档）</div>`;
+  if (key === 'btnDeleteOverride') return `<div class="tip-mini">删除该模型的本地覆盖，恢复使用在线公开价或内置默认价</div>`;
+  if (key === 'ovEdit') return `<div class="tip-mini">点击载入到上方表单进行编辑</div>`;
+  if (key === 'optSubagents') return `<div class="tip-mini">开启后，当前会话派生的子代理消耗会汇总到主会话与本次任务总额中</div>`;
+  if (key === 'budgetDaily') return `<div class="tip-mini">今日全部费用达 80% 变橙、超线变红；留空或填 0 关闭预警</div>`;
+  if (key === 'budgetTurn') return `<div class="tip-mini">单次任务费用达 80% 变橙、超线变红；留空或填 0 关闭预警</div>`;
+  if (key === 'btnExportMd') return `<div class="tip-mini">复制当前会话的 Markdown 汇总报告到剪贴板</div>`;
+  if (key === 'btnExportCsv') return `<div class="tip-mini">复制当前会话调用流水 CSV（可直接粘贴进表格软件）</div>`;
+
+  if (key.startsWith('todayconv-')) {
+    const ti = Number(key.slice(10));
+    const tc = (snap.todayBreakdown || [])[ti];
+    if (!tc) return '';
+    return `
+      <div class="tip-title">${esc(tc.title)}</div>
+      <div class="tip-row"><span>今日估算费用</span><span class="mono">${fmtCny(tc.costCny)}（占比 ${tc.costSharePct.toFixed(1)}%）</span></div>
+      <div class="tip-row"><span>今日 Token</span><span class="mono">${fmtNum(tc.tokens)} tok</span></div>
+      <div class="tip-row"><span>今日调用步数</span><span class="mono">${tc.steps} 步${tc.subagentCount > 0 ? `（含 ${tc.subagentCount} 个子代理）` : ''}</span></div>
+      <div class="tip-sep"></div>
+      <div class="tip-mini">点击该条目直接切换查看此会话详情</div>
+    `;
+  }
 
   if (key.startsWith('step-')) {
     const seq = Number(key.slice(5));
@@ -435,6 +559,10 @@ export function renderMetaStripHtml(snap: Snapshot, store: PanelStore, nowPerfMs
   const priceTag = ap
     ? `<span class="price-src src-${ap.source}" data-tip="cost">${sourceLabel(ap.source)}</span>${ap.providerOfficial ? '<span class="official-badge mini" data-tip="cost">官方</span>' : ''}${ap.tierActive && ap.tierThreshold ? `<span class="tier-badge" data-tip="cost">&gt;${fmtTok(ap.tierThreshold)}</span>` : ''}`
     : '';
+  const connBadge =
+    store.consecutiveErrors >= 2
+      ? `<button type="button" class="sec-badge err-badge" data-action="retry-poll" data-tip="connErr">断连 · 重试</button>`
+      : '';
 
   return `
     <div class="meta-bar">
@@ -443,6 +571,7 @@ export function renderMetaStripHtml(snap: Snapshot, store: PanelStore, nowPerfMs
         ${priceTag}
       </div>
       <div class="meta-right">
+        ${connBadge}
         ${latencyBadge}
         <span class="time-text tip-target" data-tip="refresh">${esc(timeStr)}</span>
       </div>
@@ -453,9 +582,10 @@ export function renderMetaStripHtml(snap: Snapshot, store: PanelStore, nowPerfMs
 export function renderContextBlockHtml(snap: Snapshot, inline: boolean): string {
   const ctxPct = snap.ctxPct ?? 0;
   const ctxLevel = ctxPct >= 80 ? 'danger' : ctxPct >= 60 ? 'warn' : 'ok';
+  const compactTag = snap.ctxCompacted ? `<span class="cp-mini">已压缩</span>` : '';
   const body = `
     <div class="ctx-head">
-      <span class="sec-title">上下文占用</span>
+      <span class="sec-title">上下文占用${compactTag}</span>
       <span class="ctx-num mono"><b>${fmtTok(snap.ctxUsedTokens ?? 0)}</b> / ${snap.ctxWindow ? fmtTok(snap.ctxWindow) : '--'} · <span class="ctx-pct-${ctxLevel}">${ctxPct.toFixed(1)}%</span></span>
     </div>
     <div class="progress">
@@ -467,7 +597,12 @@ export function renderContextBlockHtml(snap: Snapshot, inline: boolean): string 
     : `<section class="panel-card ctx-box tip-target" data-tip="ctx">${body}</section>`;
 }
 
-export function renderHeroBlockHtml(snap: Snapshot, showPriceSub: boolean, inlineCtxHtml: string): string {
+export function renderHeroBlockHtml(
+  snap: Snapshot,
+  showPriceSub: boolean,
+  inlineCtxHtml: string,
+  turnBudgetCny = 0,
+): string {
   const ap = snap.activePricing;
   const priceSub = ap
     ? `$${fmtUsdShort(ap.inputPerM)}/${fmtUsdShort(ap.cacheReadPerM)}/${fmtUsdShort(ap.outputPerM)}`
@@ -476,17 +611,23 @@ export function renderHeroBlockHtml(snap: Snapshot, showPriceSub: boolean, inlin
   const subCost = showPriceSub ? `<div class="m-sub">${esc(priceSub)}</div>` : '';
   const subSpeed = showPriceSub ? `<div class="m-sub">出 ${fmtTok(snap.turnOut ?? 0)} tok</div>` : '';
   const subCache = showPriceSub ? `<div class="m-sub">共 ${fmtTok(snap.turnTokens ?? 0)} tok</div>` : '';
+  const turnLvl = budgetLevel(snap.turnCostCny ?? 0, turnBudgetCny);
+  const turnCostCls = turnLvl === 'over' ? 'budget-over' : turnLvl === 'warn' ? 'budget-warn' : 'cost-turn';
+  const subNote =
+    (snap.turnSubagentCount ?? 0) > 0
+      ? `<span class="sub-pill">+${snap.turnSubagentCount}子代理</span>`
+      : '';
 
   return `
     <section class="panel-card hero${inlineCtxHtml ? ' has-inline-ctx' : ''}">
       <div class="sec-head">
-        <span class="sec-title">本次任务</span>
+        <span class="sec-title">本次任务${subNote}</span>
         <span class="sec-note">本轮输出 ${fmtTok(snap.turnOut ?? 0)} tok</span>
       </div>
       <div class="hero-metrics">
         <div class="metric metric-primary tip-target" data-tip="cost">
           <div class="m-label">估算费用</div>
-          <div class="m-val cost-turn">${fmtCny(snap.turnCostCny ?? 0)}</div>
+          <div class="m-val ${turnCostCls}">${fmtCny(snap.turnCostCny ?? 0)}</div>
           ${subCost}
         </div>
         <div class="metric tip-target" data-tip="speed">
@@ -505,13 +646,16 @@ export function renderHeroBlockHtml(snap: Snapshot, showPriceSub: boolean, inlin
   `;
 }
 
-export function renderSessionBandHtml(snap: Snapshot): string {
+export function renderSessionBandHtml(snap: Snapshot, dailyBudgetCny = 0): string {
   const sessSpeedText = snap.sessionTokPerS && snap.sessionTokPerS > 0 ? `${snap.sessionTokPerS.toFixed(1)} t/s` : '--';
+  const dailyLvl = budgetLevel(snap.todayCostCny ?? 0, dailyBudgetCny);
+  const dailyCls = dailyLvl ? ` budget-${dailyLvl}` : '';
+  const subTag = (snap.subagentCount ?? 0) > 0 ? `<span class="sub-pill">+${snap.subagentCount}</span>` : '';
   return `
     <section class="panel-card compare-band">
       <div class="cmp-col tip-target" data-tip="session">
         <div class="cmp-head">
-          <span class="sec-title">当前会话</span>
+          <span class="sec-title">当前会话${subTag}</span>
           <span class="sec-note">${snap.turns ?? 0}轮·${snap.steps ?? 0}步</span>
         </div>
         <div class="cmp-val mono">${fmtCny(snap.sessionCostCny ?? 0)}</div>
@@ -523,7 +667,7 @@ export function renderSessionBandHtml(snap: Snapshot): string {
           <span class="sec-title">今日全部</span>
           <span class="sec-note">${snap.todayConversations ?? 0} 会话</span>
         </div>
-        <div class="cmp-val mono">${fmtCny(snap.todayCostCny ?? 0)}</div>
+        <div class="cmp-val mono${dailyCls}">${fmtCny(snap.todayCostCny ?? 0)}</div>
         <div class="cmp-sub mono">共 ${fmtTok(snap.todayTokens ?? 0)} tok</div>
       </div>
     </section>
@@ -535,11 +679,12 @@ export function renderSessionCardHtml(snap: Snapshot, showTokenSplit: boolean, i
   const splitRow = showTokenSplit
     ? `<div class="token-split mono">输入 ${fmtTok(snap.totalIn ?? 0)} · 缓存 ${fmtTok(snap.totalCache ?? 0)} · 输出 ${fmtTok(snap.totalOut ?? 0)}</div>`
     : '';
+  const subTag = (snap.subagentCount ?? 0) > 0 ? `<span class="sub-pill">+${snap.subagentCount}子代理</span>` : '';
   return `
     <section class="panel-card session-box">
       <div class="tip-target" data-tip="session">
         <div class="sec-head">
-          <span class="sec-title">当前会话累计</span>
+          <span class="sec-title">当前会话累计${subTag}</span>
           <span class="sec-note">${snap.turns ?? 0} 轮 · ${snap.steps ?? 0} 步</span>
         </div>
         <div class="session-metrics">
@@ -567,14 +712,31 @@ export function renderSessionCardHtml(snap: Snapshot, showTokenSplit: boolean, i
   `;
 }
 
-export function renderTodayCardHtml(snap: Snapshot, solo: boolean): string {
+export function renderTodayCardHtml(snap: Snapshot, solo: boolean, dailyBudgetCny = 0): string {
+  const dailyLvl = budgetLevel(snap.todayCostCny ?? 0, dailyBudgetCny);
+  const dailyCls = dailyLvl ? ` class="budget-${dailyLvl}"` : '';
   const inner = `
     <span class="today-label">今日全部会话（${snap.todayConversations ?? 0} 个）</span>
-    <span class="today-val mono"><b>${fmtCny(snap.todayCostCny ?? 0)}</b> · ${fmtTok(snap.todayTokens ?? 0)} tok</span>
+    <span class="today-val mono"><b${dailyCls}>${fmtCny(snap.todayCostCny ?? 0)}</b> · ${fmtTok(snap.todayTokens ?? 0)} tok</span>
   `;
   return solo
     ? `<section class="panel-card today-solo tip-target" data-tip="today">${inner}</section>`
     : `<div class="today-bar tip-target" data-tip="today">${inner}</div>`;
+}
+
+function renderDetailSubtabsHtml(
+  active: 'steps' | 'models' | 'today',
+  fullTotal: number,
+  modelCount: number,
+  todayCount: number,
+): string {
+  return `
+    <div class="steps-tabs" role="tablist">
+      <button type="button" role="tab" class="tab-btn${active === 'steps' ? ' active' : ''}" data-action="tab-steps" aria-selected="${active === 'steps' ? 'true' : 'false'}">流水(${fullTotal})</button>
+      <button type="button" role="tab" class="tab-btn${active === 'models' ? ' active' : ''}" data-action="tab-models" aria-selected="${active === 'models' ? 'true' : 'false'}">模型(${modelCount})</button>
+      <button type="button" role="tab" class="tab-btn${active === 'today' ? ' active' : ''}" data-action="tab-today" aria-selected="${active === 'today' ? 'true' : 'false'}">今日(${todayCount})</button>
+    </div>
+  `;
 }
 
 export function renderStepsTableHtml(
@@ -632,11 +794,12 @@ export function renderStepsTableHtml(
         </div>
       </div>`
     : `<div class="steps-title">
-        <div class="steps-tabs" role="tablist">
-          <button type="button" role="tab" class="tab-btn active" data-action="tab-steps" aria-selected="true">调用流水 (${vm.fullTotal})</button>
-          <button type="button" role="tab" class="tab-btn" data-action="tab-models" aria-selected="false">按模型 (${(snap.modelBreakdown || []).length})</button>
+        ${renderDetailSubtabsHtml('steps', vm.fullTotal, (snap.modelBreakdown || []).length, (snap.todayBreakdown || []).length)}
+        <div class="steps-actions">
+          <button type="button" class="filter-pill${store.onlyCurrentTurn ? ' active' : ''}" data-action="toggle-only-turn" data-tip="btnOnlyTurn">仅本次</button>
+          <button type="button" class="export-btn" data-action="export-csv" data-tip="btnExportCsv">CSV</button>
+          <button type="button" class="export-btn" data-action="export-md" data-tip="btnExportMd">MD</button>
         </div>
-        <button type="button" class="filter-pill${store.onlyCurrentTurn ? ' active' : ''}" data-action="toggle-only-turn" data-tip="btnOnlyTurn">仅本次</button>
       </div>`;
 
   const wrapClass = allowLinkToDetail ? 'panel-card steps-wrap' : 'panel-card steps-wrap detail-wrap';
@@ -687,14 +850,51 @@ export function renderModelsDetailHtml(snap: Snapshot): string {
   return `
     <div id="stepsWrap" class="panel-card steps-wrap detail-wrap">
       <div class="steps-title">
-        <div class="steps-tabs" role="tablist">
-          <button type="button" role="tab" class="tab-btn" data-action="tab-steps" aria-selected="false">调用流水 (${fullTotal})</button>
-          <button type="button" role="tab" class="tab-btn active" data-action="tab-models" aria-selected="true">按模型 (${models.length})</button>
+        ${renderDetailSubtabsHtml('models', fullTotal, models.length, (snap.todayBreakdown || []).length)}
+        <div class="steps-actions">
+          <button type="button" class="export-btn" data-action="export-md" data-tip="btnExportMd">复制 MD</button>
         </div>
-        <span class="legend">按费用占比排序</span>
       </div>
       <div class="model-dist-list">
         ${rowsHtml || '<div class="empty">暂无模型统计</div>'}
+      </div>
+    </div>
+  `;
+}
+
+export function renderTodayDetailHtml(snap: Snapshot): string {
+  const list = snap.todayBreakdown || [];
+  const fullTotal = snap.recentStepsTotal ?? snap.steps ?? (snap.recentSteps || []).length;
+  const curId = snap.conversationId || '';
+  const rowsHtml = list
+    .map((tc, ti) => {
+      const share = Math.max(0, Math.min(100, tc.costSharePct || 0));
+      const isCur = tc.id === curId;
+      const subBadge = tc.subagentCount > 0 ? `<span class="sub-pill">+${tc.subagentCount}</span>` : '';
+      return `
+        <button type="button" class="model-item today-conv-item${isCur ? ' active' : ''} tip-target" data-switch-conv="${esc(tc.id)}" data-tip="todayconv-${ti}">
+          <div class="model-item-top">
+            <span class="model-item-name">${esc(tc.title)}${subBadge}</span>
+            <span class="mono model-item-cost">${fmtCny(tc.costCny)}</span>
+          </div>
+          <div class="model-bar-track"><div class="model-bar-fill${isCur ? ' current' : ''}" style="width: ${share.toFixed(1)}%"></div></div>
+          <div class="model-item-sub mono">
+            <span>${tc.steps} 步 · ${fmtTok(tc.tokens)} tok${isCur ? ' · 当前' : ''}</span>
+            <span>${share.toFixed(1)}%</span>
+          </div>
+        </button>
+      `;
+    })
+    .join('');
+
+  return `
+    <div id="stepsWrap" class="panel-card steps-wrap detail-wrap">
+      <div class="steps-title">
+        ${renderDetailSubtabsHtml('today', fullTotal, (snap.modelBreakdown || []).length, list.length)}
+        <span class="legend mono">共 ${fmtCny(snap.todayCostCny ?? 0)}</span>
+      </div>
+      <div class="model-dist-list">
+        ${rowsHtml || '<div class="empty">今日暂无活跃会话</div>'}
       </div>
     </div>
   `;
@@ -726,10 +926,12 @@ export function renderLiveModulesHtml(snap: Snapshot, store: PanelStore): string
 
     if (mod === 'hero') {
       if (seamless && next === 'context') {
-        parts.push(renderHeroBlockHtml(snap, uiPrefs.showPriceSub, renderContextBlockHtml(snap, true)));
+        parts.push(
+          renderHeroBlockHtml(snap, uiPrefs.showPriceSub, renderContextBlockHtml(snap, true), uiPrefs.turnBudgetCny),
+        );
         i += 1;
       } else {
-        parts.push(renderHeroBlockHtml(snap, uiPrefs.showPriceSub, ''));
+        parts.push(renderHeroBlockHtml(snap, uiPrefs.showPriceSub, '', uiPrefs.turnBudgetCny));
       }
       continue;
     }
@@ -741,10 +943,16 @@ export function renderLiveModulesHtml(snap: Snapshot, store: PanelStore): string
 
     if (mod === 'session') {
       if (seamless && next === 'today' && !uiPrefs.showTokenSplit) {
-        parts.push(renderSessionBandHtml(snap));
+        parts.push(renderSessionBandHtml(snap, uiPrefs.dailyBudgetCny));
         i += 1;
       } else if (next === 'today') {
-        parts.push(renderSessionCardHtml(snap, uiPrefs.showTokenSplit, renderTodayCardHtml(snap, false)));
+        parts.push(
+          renderSessionCardHtml(
+            snap,
+            uiPrefs.showTokenSplit,
+            renderTodayCardHtml(snap, false, uiPrefs.dailyBudgetCny),
+          ),
+        );
         i += 1;
       } else {
         parts.push(renderSessionCardHtml(snap, uiPrefs.showTokenSplit, ''));
@@ -753,7 +961,7 @@ export function renderLiveModulesHtml(snap: Snapshot, store: PanelStore): string
     }
 
     if (mod === 'today') {
-      parts.push(renderTodayCardHtml(snap, true));
+      parts.push(renderTodayCardHtml(snap, true, uiPrefs.dailyBudgetCny));
       continue;
     }
 
@@ -771,7 +979,9 @@ export function renderMainContentHtml(snap: Snapshot, store: PanelStore, nowPerf
     store.activeTab === 'detail'
       ? store.detailTab === 'models'
         ? renderModelsDetailHtml(snap)
-        : renderStepsTableHtml(snap, store, true, false)
+        : store.detailTab === 'today'
+          ? renderTodayDetailHtml(snap)
+          : renderStepsTableHtml(snap, store, true, false)
       : renderLiveModulesHtml(snap, store);
   return `${metaHtml}${bodyHtml}`;
 }

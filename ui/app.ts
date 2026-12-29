@@ -7,6 +7,8 @@ import {
   FALLBACK_TARGET_H,
   PRESET_DEFS,
   PanelStore,
+  buildMarkdownSummary,
+  buildStepsCsv,
   computePageRows,
   esc,
   fmtIntervalSec,
@@ -18,11 +20,13 @@ import {
   formatPricingStatusText,
   formatTierSummaryText,
   renderDrawerModelInfoHtml,
+  renderLocalOverridesHtml,
   renderMainContentHtml,
   renderModuleOrderListHtml,
   renderProviderMenuHtml,
   renderProviderTriggerHtml,
   renderShellHtml,
+  renderTierEditorHtml,
   renderTipHtml,
 } from './view.ts';
 
@@ -36,6 +40,9 @@ let inFlight = false;
 let pendingFullSteps = false;
 let lastReqWasFull = false;
 let shellMounted = false;
+let lastContentSig = '';
+let lastContentClass = '';
+let lastOverridesHtml = '';
 
 const cleanupCallbacks: Array<() => void> = [];
 
@@ -156,6 +163,30 @@ function showTip(key: string, target: HTMLElement): void {
   positionTip(target, tipEl);
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback to textarea copy below inside sandboxed iframe
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function persistUiPreferences(): void {
   const { uiPrefs } = store;
   void app
@@ -170,6 +201,9 @@ function persistUiPreferences(): void {
         recordCols: uiPrefs.recordCols,
         cardStyle: uiPrefs.cardStyle,
         pageSize: uiPrefs.pageSize,
+        includeSubagents: uiPrefs.includeSubagents,
+        dailyBudgetCny: uiPrefs.dailyBudgetCny,
+        turnBudgetCny: uiPrefs.turnBudgetCny,
       },
     })
     .catch(() => {});
@@ -232,6 +266,45 @@ function syncTierSummaryText(): void {
   el.classList.toggle('has-tier', hasTier);
 }
 
+function syncTierEditorUi(): void {
+  const editor = document.getElementById('tierEditor');
+  const toggleBtn = document.getElementById('toggleTierEditBtn');
+  if (toggleBtn) {
+    toggleBtn.textContent = store.tierEditorOpen ? '收起阶梯' : '编辑阶梯';
+  }
+  if (!editor) return;
+  editor.classList.toggle('hidden', !store.tierEditorOpen);
+  if (store.tierEditorOpen) {
+    editor.innerHTML = renderTierEditorHtml(store.pricingDraft.tiers);
+  }
+}
+
+function syncLocalOverridesUi(snap: Snapshot | null): void {
+  const overrides = snap?.localOverrides || [];
+  const curKey = store.pricingDraft.modelKey.trim().toLowerCase();
+  const hasCurOverride = Boolean(curKey && overrides.some((ov) => ov.modelKey.toLowerCase() === curKey));
+
+  document.getElementById('deleteOverrideBtn')?.classList.toggle('hidden', !hasCurOverride);
+  document.getElementById('resetFxBtn')?.classList.toggle('hidden', snap?.rateSource !== 'custom');
+
+  const wrap = document.getElementById('localOverridesWrap');
+  if (!wrap) return;
+  if (overrides.length === 0) {
+    wrap.classList.add('hidden');
+    if (lastOverridesHtml !== '') {
+      wrap.innerHTML = '';
+      lastOverridesHtml = '';
+    }
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const nextOvHtml = renderLocalOverridesHtml(overrides, store.pricingDraft.modelKey);
+  if (nextOvHtml !== lastOverridesHtml) {
+    wrap.innerHTML = nextOvHtml;
+    lastOverridesHtml = nextOvHtml;
+  }
+}
+
 function syncPricingInputsFromDraft(): void {
   const { pricingDraft } = store;
   const pairs: Array<[string, string]> = [
@@ -279,6 +352,7 @@ function syncDraftUi(): void {
     errEl.textContent = errorMsg;
     errEl.classList.toggle('hidden', !errorMsg);
   }
+  syncLocalOverridesUi(store.latestSnap);
   syncNavBadges(store.latestSnap);
 }
 
@@ -300,6 +374,7 @@ function syncPricingDrawerFromStore(snap: Snapshot | null): void {
     modelInfo.innerHTML = renderDrawerModelInfoHtml(snap);
   }
   syncTierSummaryText();
+  syncTierEditorUi();
   syncProviderSelectUi();
   updatePricingStatusText(snap);
   syncDraftUi();
@@ -330,6 +405,7 @@ function syncSettingsLayoutUi(): void {
   setCb('optTokenSplit', uiPrefs.showTokenSplit);
   setCb('optFullCols', uiPrefs.recordCols === 'full');
   setCb('optCardBorder', uiPrefs.cardStyle === 'cards');
+  setCb('optIncludeSubagents', uiPrefs.includeSubagents);
 
   const intervalInput = document.getElementById('intervalInput') as HTMLInputElement | null;
   if (intervalInput && document.activeElement !== intervalInput) {
@@ -341,6 +417,15 @@ function syncSettingsLayoutUi(): void {
   if (psInput && document.activeElement !== psInput) {
     psInput.value = uiPrefs.pageSize > 0 ? String(uiPrefs.pageSize) : '';
     psInput.placeholder = '自动';
+  }
+
+  const dailyBudgetInput = document.getElementById('dailyBudgetInput') as HTMLInputElement | null;
+  if (dailyBudgetInput && document.activeElement !== dailyBudgetInput) {
+    dailyBudgetInput.value = uiPrefs.dailyBudgetCny > 0 ? String(uiPrefs.dailyBudgetCny) : '';
+  }
+  const turnBudgetInput = document.getElementById('turnBudgetInput') as HTMLInputElement | null;
+  if (turnBudgetInput && document.activeElement !== turnBudgetInput) {
+    turnBudgetInput.value = uiPrefs.turnBudgetCny > 0 ? String(uiPrefs.turnBudgetCny) : '';
   }
 }
 
@@ -391,7 +476,7 @@ function syncToolbar(snap: Snapshot | null): void {
     settingsEl.classList.toggle('hidden', store.activeTab !== 'settings');
     if (store.activeTab === 'settings') {
       syncSettingsLayoutUi();
-      if (!store.pricingDraft.dirty && !store.pricingDraft.providerMenuOpen && snap) {
+      if (!store.pricingDraft.dirty && !store.pricingDraft.providerMenuOpen && !store.tierEditorOpen && snap) {
         populatePricingDrawer(snap);
       } else {
         updatePricingStatusText(snap);
@@ -448,30 +533,66 @@ function render(snap: Snapshot | null): void {
   const content = document.getElementById('content');
   if (!content) return;
 
-  content.className = store.uiPrefs.cardStyle === 'cards' ? 'theme-cards' : 'theme-seamless';
+  const nextClass = store.uiPrefs.cardStyle === 'cards' ? 'theme-cards' : 'theme-seamless';
+  if (nextClass !== lastContentClass) {
+    content.className = nextClass;
+    lastContentClass = nextClass;
+  }
 
+  let nextHtml: string;
   if (!snap) {
-    content.innerHTML = `<div class="empty">正在加载用量数据…</div>`;
-    return;
+    nextHtml = `<div class="empty">正在加载用量数据…</div>`;
+  } else if (snap.empty) {
+    nextHtml = `<div class="empty">暂无会话日志</div>`;
+  } else {
+    nextHtml = renderMainContentHtml(snap, store);
   }
-  if (snap.empty) {
-    content.innerHTML = `<div class="empty">暂无会话日志</div>`;
+
+  const nextSig = nextHtml.replace(
+    /(<span class="time-text[^>]*>)[^<]*(<\/span>)/,
+    '$1$2',
+  );
+  const domChanged = nextSig !== lastContentSig;
+  if (domChanged) {
+    content.innerHTML = nextHtml;
+    lastContentSig = nextSig;
+  } else if (snap && !snap.empty && snap.updatedAt) {
+    const timeEl = content.querySelector('.time-text');
+    if (timeEl) {
+      timeEl.textContent = new Date(snap.updatedAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    }
+  }
+
+  if (!snap || snap.empty) {
+    syncLiveTimerUi();
     return;
   }
 
-  content.innerHTML = renderMainContentHtml(snap, store);
   syncLiveTimerUi();
 
   if (store.activeTipKey) {
     const tipEl = document.getElementById('hoverTip');
     if (tipEl && !tipEl.classList.contains('hidden')) {
-      const nextHtml = renderTipHtml(store.activeTipKey, snap, store);
-      if (nextHtml) tipEl.innerHTML = nextHtml;
-      else hideTip();
+      const nextTipHtml = renderTipHtml(store.activeTipKey, snap, store);
+      if (nextTipHtml) {
+        tipEl.innerHTML = nextTipHtml;
+        if (domChanged) {
+          const targetEl = document.querySelector(`[data-tip="${CSS.escape(store.activeTipKey)}"]`) as HTMLElement | null;
+          if (targetEl) positionTip(targetEl, tipEl);
+        }
+      } else {
+        hideTip();
+      }
     }
   }
 
-  window.requestAnimationFrame(recalcHostPageSize);
+  if (domChanged) {
+    window.requestAnimationFrame(recalcHostPageSize);
+  }
   if (snap.recentStepsTruncated && store.needsFullSteps(snap) && !inFlight && !lastReqWasFull) {
     void fetchSnapshot(true);
   }
@@ -536,6 +657,18 @@ function ensureShell(): void {
       return;
     }
 
+    const switchEl = (e.target as HTMLElement | null)?.closest('[data-switch-conv]') as HTMLElement | null;
+    if (switchEl) {
+      const targetCid = switchEl.getAttribute('data-switch-conv') || '';
+      if (targetCid) {
+        hideTip();
+        store.selectConversation(targetCid);
+        switchMainTab('live');
+        void fetchSnapshot();
+      }
+      return;
+    }
+
     const actionEl = (e.target as HTMLElement | null)?.closest('[data-action]') as HTMLElement | null;
     if (!actionEl) return;
     const action = actionEl.getAttribute('data-action');
@@ -545,6 +678,25 @@ function ensureShell(): void {
     } else if (action === 'tab-models') {
       store.detailTab = 'models';
       render(store.latestSnap);
+    } else if (action === 'tab-today') {
+      store.detailTab = 'today';
+      render(store.latestSnap);
+    } else if (action === 'retry-poll') {
+      void fetchSnapshot();
+    } else if (action === 'export-md' || action === 'export-csv') {
+      if (store.latestSnap && !store.latestSnap.empty) {
+        const payload =
+          action === 'export-md'
+            ? buildMarkdownSummary(store.latestSnap)
+            : buildStepsCsv(store.latestSnap);
+        const origLabel = actionEl.textContent || '';
+        void copyTextToClipboard(payload).then((ok) => {
+          actionEl.textContent = ok ? '已复制' : '失败';
+          window.setTimeout(() => {
+            if (actionEl.isConnected) actionEl.textContent = origLabel;
+          }, 1400);
+        });
+      }
     } else if (action === 'toggle-only-turn') {
       const { needsFullFetch } = store.toggleOnlyCurrentTurn();
       if (needsFullFetch) void fetchSnapshot(true);
@@ -696,6 +848,151 @@ function bindControls(): void {
   bindDensity('optFullCols', 'recordCols');
   bindDensity('optCardBorder', 'cardStyle');
 
+  const optIncludeSub = document.getElementById('optIncludeSubagents') as HTMLInputElement | null;
+  if (optIncludeSub) {
+    optIncludeSub.onchange = () => {
+      store.setIncludeSubagents(optIncludeSub.checked);
+      syncSettingsLayoutUi();
+      persistUiPreferences();
+      void fetchSnapshot();
+    };
+  }
+
+  const bindBudget = (id: string, key: 'dailyBudgetCny' | 'turnBudgetCny'): void => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (!el) return;
+    el.onchange = () => {
+      const saved = store.setBudgetPref(key, el.value);
+      el.value = saved > 0 ? String(saved) : '';
+      persistUiPreferences();
+      render(store.latestSnap);
+    };
+    el.onkeydown = (e) => {
+      if (e.key === 'Enter') el.blur();
+    };
+  };
+  bindBudget('dailyBudgetInput', 'dailyBudgetCny');
+  bindBudget('turnBudgetInput', 'turnBudgetCny');
+
+  const resetFxBtn = document.getElementById('resetFxBtn') as HTMLButtonElement | null;
+  if (resetFxBtn) {
+    resetFxBtn.onclick = async () => {
+      resetFxBtn.disabled = true;
+      store.pricingDraft.statusMsg = '正在恢复自动实时汇率…';
+      updatePricingStatusText(store.latestSnap);
+      try {
+        await app.callServerTool({
+          name: 'reset_model_pricing',
+          arguments: { resetCustomRate: true },
+        });
+        store.pricingDraft.dirty = false;
+        store.pricingDraft.statusMsg = '已恢复每 24h 自动实时汇率';
+        await fetchSnapshot();
+        populatePricingDrawer(store.latestSnap);
+      } catch (err) {
+        store.pricingDraft.errorMsg = `恢复失败：${err instanceof Error ? err.message : String(err || '')}`;
+        syncDraftUi();
+      } finally {
+        resetFxBtn.disabled = false;
+      }
+    };
+  }
+
+  const toggleTierEditBtn = document.getElementById('toggleTierEditBtn');
+  if (toggleTierEditBtn) {
+    toggleTierEditBtn.onclick = () => {
+      store.tierEditorOpen = !store.tierEditorOpen;
+      syncTierEditorUi();
+    };
+  }
+
+  const tierEditor = document.getElementById('tierEditor');
+  if (tierEditor) {
+    tierEditor.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-tier-add]')) {
+        store.addDraftTier();
+        syncTierSummaryText();
+        syncTierEditorUi();
+        syncDraftUi();
+        return;
+      }
+      const delBtn = target?.closest('[data-tier-del]') as HTMLElement | null;
+      if (delBtn) {
+        const idx = Number(delBtn.getAttribute('data-tier-del'));
+        store.removeDraftTier(idx);
+        syncTierSummaryText();
+        syncTierEditorUi();
+        syncDraftUi();
+      }
+    });
+    tierEditor.addEventListener('input', (e) => {
+      const input = e.target as HTMLInputElement | null;
+      if (!input) return;
+      const field = input.getAttribute('data-tier-field') as
+        | 'thresholdK'
+        | 'inputPerM'
+        | 'cacheReadPerM'
+        | 'outputPerM'
+        | null;
+      const idx = Number(input.getAttribute('data-tier-idx'));
+      if (field && Number.isFinite(idx)) {
+        store.updateDraftTier(idx, field, input.value);
+        syncTierSummaryText();
+        syncDraftUi();
+      }
+    });
+  }
+
+  const handleDeleteOverride = async (targetKey: string): Promise<void> => {
+    const cleanKey = targetKey.trim();
+    if (!cleanKey) return;
+    store.pricingDraft.statusMsg = `正在删除本地覆盖 ${cleanKey}…`;
+    updatePricingStatusText(store.latestSnap);
+    try {
+      await app.callServerTool({
+        name: 'reset_model_pricing',
+        arguments: { modelKey: cleanKey },
+      });
+      store.pricingDraft.dirty = false;
+      store.pricingDraft.statusMsg = `已删除 ${cleanKey} 本地覆盖，恢复使用在线/内置价`;
+      await fetchSnapshot();
+      populatePricingDrawer(store.latestSnap);
+    } catch (err) {
+      store.pricingDraft.errorMsg = `删除失败：${err instanceof Error ? err.message : String(err || '')}`;
+      syncDraftUi();
+    }
+  };
+
+  const deleteOverrideBtn = document.getElementById('deleteOverrideBtn');
+  if (deleteOverrideBtn) {
+    deleteOverrideBtn.onclick = () => {
+      void handleDeleteOverride(store.pricingDraft.modelKey);
+    };
+  }
+
+  const localOverridesWrap = document.getElementById('localOverridesWrap');
+  if (localOverridesWrap) {
+    localOverridesWrap.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const delEl = target?.closest('[data-ov-del]') as HTMLElement | null;
+      if (delEl) {
+        const k = delEl.getAttribute('data-ov-del') || '';
+        void handleDeleteOverride(k);
+        return;
+      }
+      const editEl = target?.closest('[data-ov-edit]') as HTMLElement | null;
+      if (editEl) {
+        const k = editEl.getAttribute('data-ov-edit') || '';
+        const row = (store.latestSnap?.localOverrides || []).find((ov) => ov.modelKey === k);
+        if (row) {
+          store.loadOverrideIntoDraft(row);
+          syncPricingDrawerFromStore(store.latestSnap);
+        }
+      }
+    });
+  }
+
   const intervalInput = document.getElementById('intervalInput') as HTMLInputElement | null;
   if (intervalInput) {
     intervalInput.onchange = () => applyRefreshInterval(intervalInput.value);
@@ -755,6 +1052,7 @@ function bindControls(): void {
       if (opt) {
         syncPricingInputsFromDraft();
         syncTierSummaryText();
+        syncTierEditorUi();
         syncProviderSelectUi();
         const tierDesc =
           opt.tiers && opt.tiers.length > 0
@@ -871,10 +1169,13 @@ async function fetchSnapshot(forceFull = false): Promise<void> {
       arguments: args,
     });
     if (res && res.structuredContent) {
+      store.recordPollSuccess();
       render(res.structuredContent as Snapshot);
     }
   } catch {
-    // Ignore transient poll errors while host reloads
+    if (store.recordPollError() && store.latestSnap) {
+      render(store.latestSnap);
+    }
   } finally {
     inFlight = false;
     if (pendingFullSteps) {
@@ -895,6 +1196,7 @@ function setupPolling(): void {
   stopPolling();
   if (store.autoRefresh) {
     pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       void fetchSnapshot();
     }, store.refreshIntervalMs);
   }

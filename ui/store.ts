@@ -44,9 +44,31 @@ export interface ModelRow {
   costSharePct: number;
 }
 
+export interface TodayConvRow {
+  id: string;
+  title: string;
+  costCny: number;
+  tokens: number;
+  steps: number;
+  subagentCount: number;
+  costSharePct: number;
+}
+
+export interface LocalOverrideRow {
+  modelKey: string;
+  inputPerM: number;
+  cacheReadPerM: number;
+  outputPerM: number;
+  contextWindow: number;
+  providerName: string;
+  providerOfficial: boolean;
+  tiers: PricingTier[];
+}
+
 export type ModuleId = 'hero' | 'context' | 'session' | 'today' | 'records';
 export type PresetId = 'minimal' | 'balanced' | 'full' | 'custom';
 export type MainTab = 'live' | 'detail' | 'settings';
+export type DetailTab = 'steps' | 'models' | 'today';
 
 export interface VisibleSections {
   hero: boolean;
@@ -65,6 +87,9 @@ export interface UiPreferences {
   recordCols: 'compact' | 'full';
   cardStyle: 'seamless' | 'cards';
   pageSize: number;
+  includeSubagents: boolean;
+  dailyBudgetCny: number;
+  turnBudgetCny: number;
 }
 
 export interface ConvOption {
@@ -87,7 +112,8 @@ export interface ActivePricing {
   providerName?: string;
   providerOfficial?: boolean;
   contextWindow: number;
-  source: 'local' | 'online' | 'default';
+  source: 'local' | 'online' | 'builtin' | 'default';
+  isUserOverride?: boolean;
   matchedKey: string;
   suggestedKey: string;
 }
@@ -126,15 +152,27 @@ export interface Snapshot {
   ctxUsedTokens?: number;
   ctxWindow?: number;
   ctxPct?: number;
+  ctxCompacted?: boolean;
   turnCostCny?: number;
   sessionCostCny?: number;
+  mainTurnCostCny?: number;
+  mainSessionCostCny?: number;
+  subagentCount?: number;
+  subagentSteps?: number;
+  subagentTokens?: number;
+  subagentCostCny?: number;
+  turnSubagentCount?: number;
+  turnSubagentTokens?: number;
+  turnSubagentCostCny?: number;
   usdToCny?: number;
   rateSource?: 'custom' | 'online' | 'default';
   activePricing?: ActivePricing;
   onlinePricingMeta?: OnlinePricingMeta;
+  localOverrides?: LocalOverrideRow[];
   todayCostCny?: number;
   todayTokens?: number;
   todayConversations?: number;
+  todayBreakdown?: TodayConvRow[];
   refreshIntervalMs?: number;
   visibleSections?: Partial<VisibleSections>;
   pageSize?: number;
@@ -222,7 +260,10 @@ export const MODULE_META: Record<ModuleId, { title: string; desc: string }> = {
 
 export const ALL_MODULES: ModuleId[] = ['hero', 'context', 'session', 'today', 'records'];
 
-export const PRESET_DEFS: Record<'minimal' | 'balanced' | 'full', Omit<UiPreferences, 'pageSize'>> = {
+export const PRESET_DEFS: Record<
+  'minimal' | 'balanced' | 'full',
+  Omit<UiPreferences, 'pageSize' | 'includeSubagents' | 'dailyBudgetCny' | 'turnBudgetCny'>
+> = {
   minimal: {
     preset: 'minimal',
     moduleOrder: ['hero', 'context', 'session', 'today', 'records'],
@@ -317,7 +358,80 @@ export function fmtUsdShort(v: number): string {
 export function sourceLabel(src?: string): string {
   if (src === 'local') return '本地价';
   if (src === 'online') return '在线价';
+  if (src === 'builtin') return '内置价';
   return '默认价';
+}
+
+export function budgetLevel(cost: number, budget: number): '' | 'warn' | 'over' {
+  if (!budget || budget <= 0) return '';
+  if (cost >= budget) return 'over';
+  if (cost >= budget * 0.8) return 'warn';
+  return '';
+}
+
+function clampBudgetVal(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(Math.min(100000, n) * 100) / 100;
+}
+
+export function buildMarkdownSummary(snap: Snapshot): string {
+  const lines: string[] = [
+    `## Antigravity 用量摘要 — ${snap.title || snap.conversationId || '当前会话'}`,
+    '',
+    `- **模型**：\`${snap.model || 'unknown'}\`（${sourceLabel(snap.activePricing?.source)}${snap.activePricing?.providerName ? ` · ${snap.activePricing.providerName}` : ''}）`,
+    `- **本次任务**：${fmtCny(snap.turnCostCny ?? 0)} · ${fmtTok(snap.turnTokens ?? 0)} tok · 速率 ${snap.turnTokPerS && snap.turnTokPerS > 0 ? `${snap.turnTokPerS.toFixed(1)} t/s` : '--'} · 命中 ${(snap.turnCachePct ?? 0).toFixed(1)}% · 耗时 ${fmtDur(snap.turnLatencyS ?? 0)}`,
+    `- **当前会话**：${fmtCny(snap.sessionCostCny ?? 0)}（${snap.turns ?? 0} 轮 · ${snap.steps ?? 0} 步 · ${fmtTok(snap.totalTokens ?? 0)} tok · 命中 ${(snap.sessionCachePct ?? 0).toFixed(1)}%）`,
+  ];
+  if ((snap.subagentCount ?? 0) > 0) {
+    lines.push(
+      `- **子代理明细**：主会话 ${fmtCny(snap.mainSessionCostCny ?? 0)} + ${snap.subagentCount} 个子代理 ${fmtCny(snap.subagentCostCny ?? 0)}（${fmtTok(snap.subagentTokens ?? 0)} tok）`,
+    );
+  }
+  lines.push(
+    `- **上下文占用**：${fmtTok(snap.ctxUsedTokens ?? 0)} / ${snap.ctxWindow ? fmtTok(snap.ctxWindow) : '--'} (${(snap.ctxPct ?? 0).toFixed(1)}%)`,
+    `- **今日全部**：${fmtCny(snap.todayCostCny ?? 0)}（${snap.todayConversations ?? 0} 会话 · ${fmtTok(snap.todayTokens ?? 0)} tok）`,
+  );
+  const models = snap.modelBreakdown || [];
+  if (models.length > 0) {
+    lines.push('', '### 按模型分布', '', '| 模型 | 步数 | Token | 缓存命中 | 估算费用 | 占比 |', '| :--- | ---: | ---: | ---: | ---: | ---: |');
+    for (const m of models) {
+      lines.push(
+        `| \`${m.model}\` | ${m.steps} | ${fmtTok(m.totalTok)} | ${m.cachePct.toFixed(1)}% | ${fmtCny(m.costCny)} | ${m.costSharePct.toFixed(1)}% |`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+export function buildStepsCsv(snap: Snapshot): string {
+  const escCsv = (v: string | number | boolean): string => {
+    const s = String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const rows = [
+    ['seq', 'kind', 'createdAt', 'model', 'inTok', 'cacheTok', 'outTok', 'cachePct', 'costCny', 'tierThreshold', 'inCurrentTurn'].join(','),
+  ];
+  for (const st of snap.recentSteps || []) {
+    rows.push(
+      [
+        st.seq,
+        st.kind || 'planner',
+        st.createdAt || '',
+        st.model || '',
+        st.inTok,
+        st.cacheTok,
+        st.outTok,
+        st.cachePct.toFixed(1),
+        st.costCny.toFixed(4),
+        st.tierThreshold || 0,
+        st.inCurrentTurn ? 'true' : 'false',
+      ]
+        .map(escCsv)
+        .join(','),
+    );
+  }
+  return rows.join('\n');
 }
 
 export function rateSourceLabel(src?: string): string {
@@ -388,6 +502,9 @@ export function normalizePrefs(
     recordCols: raw?.recordCols === 'full' || raw?.recordCols === 'compact' ? raw.recordCols : base.recordCols,
     cardStyle: raw?.cardStyle === 'cards' || raw?.cardStyle === 'seamless' ? raw.cardStyle : base.cardStyle,
     pageSize,
+    includeSubagents: typeof raw?.includeSubagents === 'boolean' ? raw.includeSubagents : true,
+    dailyBudgetCny: clampBudgetVal(raw?.dailyBudgetCny),
+    turnBudgetCny: clampBudgetVal(raw?.turnBudgetCny),
   };
 }
 
@@ -449,11 +566,13 @@ export class PanelStore {
   latestSnap: Snapshot | null = null;
   lastConvSig = '';
   activeTab: MainTab = 'live';
-  detailTab: 'steps' | 'models' = 'steps';
+  detailTab: DetailTab = 'steps';
   onlyCurrentTurn = false;
   recordsPage = 1;
   lastRenderedConvId = '';
   activeTipKey = '';
+  consecutiveErrors = 0;
+  tierEditorOpen = false;
 
   prefsSynced = false;
   uiPrefs: UiPreferences = {
@@ -461,6 +580,9 @@ export class PanelStore {
     visibleSections: { ...PRESET_DEFS.balanced.visibleSections },
     moduleOrder: [...PRESET_DEFS.balanced.moduleOrder],
     pageSize: 0,
+    includeSubagents: true,
+    dailyBudgetCny: 0,
+    turnBudgetCny: 0,
   };
 
   hostMaxHeightPx: number | null = null;
@@ -709,6 +831,95 @@ export class PanelStore {
     else next.cardStyle = value ? 'cards' : 'seamless';
     this.uiPrefs = next;
     this.prefsSynced = true;
+  }
+
+  setIncludeSubagents(value: boolean): void {
+    this.uiPrefs = { ...this.uiPrefs, includeSubagents: value };
+    this.prefsSynced = true;
+  }
+
+  setBudgetPref(which: 'dailyBudgetCny' | 'turnBudgetCny', raw: string): number {
+    const clamped = clampBudgetVal(raw);
+    this.uiPrefs = { ...this.uiPrefs, [which]: clamped };
+    this.prefsSynced = true;
+    return clamped;
+  }
+
+  recordPollSuccess(): boolean {
+    const wasErr = this.consecutiveErrors >= 2;
+    this.consecutiveErrors = 0;
+    return wasErr;
+  }
+
+  recordPollError(): boolean {
+    const prev = this.consecutiveErrors;
+    this.consecutiveErrors += 1;
+    return prev < 2 && this.consecutiveErrors >= 2;
+  }
+
+  loadOverrideIntoDraft(row: LocalOverrideRow): void {
+    this.pricingDraft = {
+      ...this.pricingDraft,
+      modelKey: row.modelKey,
+      inputPerM: String(row.inputPerM),
+      cacheReadPerM: String(row.cacheReadPerM),
+      outputPerM: String(row.outputPerM),
+      ctxK: row.contextWindow > 0 ? String(Math.round(row.contextWindow / 1000)) : '',
+      providerName: row.providerName || '',
+      providerOfficial: Boolean(row.providerOfficial),
+      tiers: row.tiers ? row.tiers.map((t) => ({ ...t })) : [],
+      providers: [],
+      selectedProviderId: '',
+      providerMenuOpen: false,
+      dirty: true,
+      errorMsg: '',
+      statusMsg: `已载入本地覆盖 ${row.modelKey}，修改后点「保存并重算」生效`,
+    };
+  }
+
+  addDraftTier(): void {
+    const cur = this.pricingDraft.tiers;
+    const lastTh = cur.length > 0 ? cur[cur.length - 1].threshold : 0;
+    const baseIn = Number(this.pricingDraft.inputPerM) || 1;
+    const baseCache = Number(this.pricingDraft.cacheReadPerM) || 0.1;
+    const baseOut = Number(this.pricingDraft.outputPerM) || 5;
+    this.pricingDraft.tiers = [
+      ...cur,
+      {
+        threshold: lastTh > 0 ? lastTh + 200000 : 200000,
+        inputPerM: Math.round(baseIn * 2 * 10000) / 10000,
+        cacheReadPerM: Math.round(baseCache * 2 * 10000) / 10000,
+        outputPerM: Math.round(baseOut * 1.5 * 10000) / 10000,
+      },
+    ];
+    this.pricingDraft.dirty = true;
+    this.pricingDraft.errorMsg = '';
+  }
+
+  updateDraftTier(
+    idx: number,
+    field: 'thresholdK' | 'inputPerM' | 'cacheReadPerM' | 'outputPerM',
+    rawVal: string,
+  ): void {
+    if (idx < 0 || idx >= this.pricingDraft.tiers.length) return;
+    const num = Number(rawVal);
+    if (!Number.isFinite(num) || num < 0) return;
+    const next = this.pricingDraft.tiers.map((t) => ({ ...t }));
+    if (field === 'thresholdK') {
+      next[idx].threshold = Math.max(1000, Math.round(num * 1000));
+    } else {
+      next[idx][field] = num;
+    }
+    this.pricingDraft.tiers = next;
+    this.pricingDraft.dirty = true;
+    this.pricingDraft.errorMsg = '';
+  }
+
+  removeDraftTier(idx: number): void {
+    if (idx < 0 || idx >= this.pricingDraft.tiers.length) return;
+    this.pricingDraft.tiers = this.pricingDraft.tiers.filter((_, i) => i !== idx);
+    this.pricingDraft.dirty = true;
+    this.pricingDraft.errorMsg = '';
   }
 
   setPageSizePref(nextVal: number): { needsFullFetch: boolean } {

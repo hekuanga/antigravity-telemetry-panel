@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import {
   PRESET_DEFS,
   PanelStore,
+  budgetLevel,
+  buildMarkdownSummary,
+  buildStepsCsv,
   computePageRows,
   fmtCny,
   fmtDur,
@@ -13,7 +16,7 @@ import {
   normalizePrefs,
 } from './store.ts';
 import type { Snapshot, StepRow } from './store.ts';
-import { renderMainContentHtml, renderTipHtml } from './view.ts';
+import { renderMainContentHtml, renderShellHtml, renderTipHtml, renderTodayDetailHtml } from './view.ts';
 
 function makeSteps(count: number, currentTurnCount = 2): StepRow[] {
   const rows: StepRow[] = [];
@@ -330,5 +333,50 @@ describe('pure view rendering', () => {
     const tipHtml = renderTipHtml('cost', snap, store);
     assert.match(tipHtml, /实时计价详情/);
     assert.match(tipHtml, /Google AI Studio/);
+
+    // Ensure zero native HTML title attributes remain across shell & rendered views
+    assert.doesNotMatch(renderShellHtml(3000), /\stitle="/);
+    assert.doesNotMatch(html, /\stitle="/);
+  });
+
+  it('supports budget alerts, draft tier editing, today breakdown, and MD/CSV export', () => {
+    const store = new PanelStore();
+    assert.equal(budgetLevel(10, 0), '');
+    assert.equal(budgetLevel(8.5, 10), 'warn');
+    assert.equal(budgetLevel(10.5, 10), 'over');
+
+    // Poll error counter flips after 2 consecutive failures and resets on success
+    assert.equal(store.recordPollError(), false);
+    assert.equal(store.recordPollError(), true);
+    assert.equal(store.consecutiveErrors, 2);
+    assert.equal(store.recordPollSuccess(), true);
+    assert.equal(store.consecutiveErrors, 0);
+
+    // Draft tier add / update / remove
+    store.populatePricingDraft(makeSnapshot());
+    assert.equal(store.pricingDraft.tiers.length, 1);
+    store.addDraftTier();
+    assert.equal(store.pricingDraft.tiers.length, 2);
+    store.updateDraftTier(1, 'thresholdK', '500');
+    assert.equal(store.pricingDraft.tiers[1].threshold, 500000);
+    store.removeDraftTier(0);
+    assert.equal(store.pricingDraft.tiers.length, 1);
+
+    const snap = makeSnapshot({
+      todayBreakdown: [
+        { id: 'conv-1', title: '架构审查讨论', costCny: 6.0, tokens: 1200000, steps: 25, subagentCount: 2, costSharePct: 58.8 },
+        { id: 'conv-2', title: '其他任务', costCny: 4.2, tokens: 900000, steps: 10, subagentCount: 0, costSharePct: 41.2 },
+      ],
+    });
+    const todayHtml = renderTodayDetailHtml(snap);
+    assert.match(todayHtml, /data-switch-conv="conv-2"/);
+    assert.match(todayHtml, /\+2/);
+
+    const md = buildMarkdownSummary(snap);
+    assert.match(md, /Antigravity 用量摘要/);
+    assert.match(md, /今日全部/);
+    const csv = buildStepsCsv(snap);
+    assert.match(csv, /^seq,kind,createdAt,model/);
+    assert.equal(csv.split('\n').length, 21);
   });
 });
