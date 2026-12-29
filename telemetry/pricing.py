@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import re
 import threading
@@ -70,7 +71,7 @@ _PRETTY_PROVIDER_MAP = {
 
 
 def default_fetch_json(url: str, timeout: float = 8.0) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "antigravity-telemetry-panel/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "antigravity-telemetry-panel/2.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
@@ -385,7 +386,13 @@ def _serialize_provider_option(
     }
 
 
-def _format_resolved_entry(val: dict[str, Any], source: str, matched_key: str) -> dict[str, Any]:
+def _format_resolved_entry(
+    val: dict[str, Any],
+    source: str,
+    matched_key: str,
+    *,
+    is_user_override: bool = False,
+) -> dict[str, Any]:
     if source == "default":
         pname, pofficial = "", False
     else:
@@ -400,6 +407,7 @@ def _format_resolved_entry(val: dict[str, Any], source: str, matched_key: str) -
         "provider_official": pofficial,
         "source": source,
         "matchedKey": matched_key,
+        "is_user_override": is_user_override,
     }
 
 
@@ -513,13 +521,14 @@ def _merge_litellm_models(
 
 
 class PricingCatalog:
-    """Thread-safe model pricing catalog encapsulating local overrides, online cache, FX rates, and sync."""
+    """Thread-safe model pricing catalog encapsulating user overrides, built-in defaults, online cache, FX rates, and sync."""
 
     def __init__(
         self,
         pricing_path: Path | str,
         online_path: Path | str,
         *,
+        user_pricing_path: Path | str | None = None,
         auto_sync_interval_s: float = AUTO_SYNC_INTERVAL_S,
         auto_sync_delay_s: float = AUTO_SYNC_DELAY_S,
         fetcher: Callable[[str, float], Any] | None = None,
@@ -533,19 +542,34 @@ class PricingCatalog:
         self._sync_exec_lock = threading.Lock()
         self._auto_sync_started = False
 
-        self._local_cache = JsonFileCache(pricing_path, _build_cfg_model_index)
+        base_path = Path(pricing_path)
+        self._local_cache = JsonFileCache(base_path, _build_cfg_model_index)
+        if user_pricing_path is not None and Path(user_pricing_path) != base_path:
+            self._has_separate_user_file = True
+            self._user_cache = JsonFileCache(user_pricing_path, _build_cfg_model_index)
+        else:
+            self._has_separate_user_file = False
+            self._user_cache = self._local_cache
         self._online_cache = JsonFileCache(online_path, _build_cfg_model_index)
         self._resolved_cache: dict[tuple[Any, Any, str], dict[str, Any]] = {}
         self._resolved_sig: tuple[Any, Any] | None = None
 
-    def signatures(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-        """Return `(local_sig, online_sig)` so callers can key downstream caches cleanly."""
+    def signatures(self) -> tuple[Any, tuple[int, int, int]]:
+        """Return `(pricing_sig, online_sig)` so callers can key downstream caches cleanly."""
+        if self._has_separate_user_file:
+            return (self._user_cache.signature(), self._local_cache.signature()), self._online_cache.signature()
         return self._local_cache.signature(), self._online_cache.signature()
 
     def resolve(self, model_name: str) -> dict[str, Any]:
-        """Resolve pricing with priority: local `pricing.json` -> online cache -> local `default`."""
+        """Resolve pricing with priority: user override -> online (or single-file local) -> built-in -> default."""
         with self._lock:
-            local_cfg, p_sig, local_idx = self._local_cache.load()
+            builtin_cfg, b_sig, builtin_idx = self._local_cache.load()
+            if self._has_separate_user_file:
+                _, u_sig, user_idx = self._user_cache.load()
+                p_sig: Any = (u_sig, b_sig)
+            else:
+                user_idx = builtin_idx
+                p_sig = b_sig
             _, o_sig, online_idx = self._online_cache.load()
             pair_sig = (p_sig, o_sig)
             if self._resolved_sig != pair_sig:
@@ -556,16 +580,32 @@ class PricingCatalog:
             if cached is not None:
                 return cached
 
-        hit = _match_from_index(model_name, local_idx[0], local_idx[1])
-        if hit:
-            res = _format_resolved_entry(hit[1], "local", hit[0])
-        else:
-            hit = _match_from_index(model_name, online_idx[0], online_idx[1])
+        if self._has_separate_user_file:
+            hit = _match_from_index(model_name, user_idx[0], user_idx[1])
             if hit:
-                res = _format_resolved_entry(hit[1], "online", hit[0])
+                res = _format_resolved_entry(hit[1], "local", hit[0], is_user_override=True)
             else:
-                default = local_cfg.get("default") or {}
-                res = _format_resolved_entry(default, "default", "default")
+                hit = _match_from_index(model_name, online_idx[0], online_idx[1])
+                if hit:
+                    res = _format_resolved_entry(hit[1], "online", hit[0], is_user_override=False)
+                else:
+                    hit = _match_from_index(model_name, builtin_idx[0], builtin_idx[1])
+                    if hit:
+                        res = _format_resolved_entry(hit[1], "builtin", hit[0], is_user_override=False)
+                    else:
+                        default = builtin_cfg.get("default") or {}
+                        res = _format_resolved_entry(default, "default", "default", is_user_override=False)
+        else:
+            hit = _match_from_index(model_name, builtin_idx[0], builtin_idx[1])
+            if hit:
+                res = _format_resolved_entry(hit[1], "local", hit[0], is_user_override=True)
+            else:
+                hit = _match_from_index(model_name, online_idx[0], online_idx[1])
+                if hit:
+                    res = _format_resolved_entry(hit[1], "online", hit[0], is_user_override=False)
+                else:
+                    default = builtin_cfg.get("default") or {}
+                    res = _format_resolved_entry(default, "default", "default", is_user_override=False)
 
         with self._lock:
             if self._resolved_sig == pair_sig:
@@ -573,13 +613,14 @@ class PricingCatalog:
         return res
 
     def resolve_usd_to_cny(self) -> tuple[float, str]:
-        """Priority: explicit user custom rate -> synced online rate -> local fallback -> 7.25."""
-        pricing_cfg, _, _ = self._local_cache.load()
+        """Priority: explicit user custom rate -> synced online rate -> built-in fallback -> 7.25."""
+        user_cfg, _, _ = self._user_cache.load()
+        builtin_cfg, _, _ = self._local_cache.load()
         online_cfg, _, _ = self._online_cache.load()
 
-        if pricing_cfg.get("usd_to_cny_custom"):
+        if user_cfg.get("usd_to_cny_custom"):
             try:
-                r = float(pricing_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
+                r = float(user_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
                 if 0.1 <= r <= 1000:
                     return round(r, 4), "custom"
             except Exception:
@@ -591,12 +632,34 @@ class PricingCatalog:
         except Exception:
             pass
         try:
-            fallback_r = float(pricing_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
+            fallback_r = float(builtin_cfg.get("usd_to_cny") or DEFAULT_USD_TO_CNY)
             if 0.1 <= fallback_r <= 1000:
                 return round(fallback_r, 4), "default"
         except Exception:
             pass
         return DEFAULT_USD_TO_CNY, "default"
+
+    def list_user_overrides(self) -> list[dict[str, Any]]:
+        """List all model entries currently saved in the user override file."""
+        cfg, _, _ = self._user_cache.load()
+        models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+        out: list[dict[str, Any]] = []
+        for k in sorted(models.keys(), key=lambda x: str(x).lower()):
+            val = models.get(k)
+            if not isinstance(val, dict):
+                continue
+            entry = _format_resolved_entry(val, "local", str(k), is_user_override=True)
+            out.append({
+                "modelKey": str(k),
+                "inputPerM": entry["input_per_m"],
+                "cacheReadPerM": entry["cache_read_per_m"],
+                "outputPerM": entry["output_per_m"],
+                "contextWindow": entry["context_window"],
+                "providerName": entry["provider_name"],
+                "providerOfficial": entry["provider_official"],
+                "tiers": tiers_to_camel(entry["tiers"]),
+            })
+        return out
 
     def online_meta(self) -> dict[str, Any]:
         online_cfg, _, _ = self._online_cache.load()
@@ -635,13 +698,14 @@ class PricingCatalog:
             "providerOfficial": bool(active.get("provider_official")),
             "contextWindow": active["context_window"],
             "source": active["source"],
+            "isUserOverride": bool(active.get("is_user_override")),
             "matchedKey": active["matchedKey"],
             "suggestedKey": suggest_model_key(latest_model),
         }
         return active, payload
 
     def save_override(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Persist custom FX rate and/or per-model pricing override to `pricing.json` under lock."""
+        """Persist custom FX rate and/or per-model pricing override to user override file under lock."""
         model_key = str(args.get("modelKey") or "").strip()
 
         def _apply(cfg: dict[str, Any]) -> float:
@@ -695,9 +759,47 @@ class PricingCatalog:
             return float(cfg.get("usd_to_cny", DEFAULT_USD_TO_CNY))
 
         with self._lock:
-            saved_rate = self._local_cache.mutate(_apply)
+            saved_rate = self._user_cache.mutate(_apply)
             self._resolved_cache.clear()
         return {"ok": True, "modelKey": model_key, "usdToCny": saved_rate}
+
+    def delete_override(self, model_key: str) -> dict[str, Any]:
+        """Remove a saved model override from the user pricing file so it falls back to online/built-in pricing."""
+        target = (model_key or "").strip()
+        if not target:
+            return {"ok": False, "deleted": False, "modelKey": ""}
+
+        def _remove(cfg: dict[str, Any]) -> bool:
+            models = cfg.get("models")
+            if not isinstance(models, dict):
+                return False
+            if target in models:
+                del models[target]
+                return True
+            lower = target.lower()
+            for existing_key in list(models.keys()):
+                if str(existing_key).lower() == lower:
+                    del models[existing_key]
+                    return True
+            return False
+
+        with self._lock:
+            deleted = bool(self._user_cache.mutate(_remove))
+            self._resolved_cache.clear()
+        return {"ok": True, "deleted": deleted, "modelKey": target}
+
+    def reset_custom_rate(self) -> dict[str, Any]:
+        """Clear manual FX override so 24h auto-synced online FX rate takes effect again."""
+        def _clear(cfg: dict[str, Any]) -> None:
+            cfg.pop("usd_to_cny_custom", None)
+            if self._has_separate_user_file:
+                cfg.pop("usd_to_cny", None)
+
+        with self._lock:
+            self._user_cache.mutate(_clear)
+            self._resolved_cache.clear()
+        rate, src = self.resolve_usd_to_cny()
+        return {"ok": True, "usdToCny": rate, "rateSource": src}
 
     def fetch_usd_to_cny(self) -> tuple[float | None, str]:
         for url, label in ((FX_PRIMARY_URL, "open.er-api"), (FX_FALLBACK_URL, "frankfurter")):
@@ -814,35 +916,51 @@ class PricingCatalog:
         return providers
 
     def sync_catalog(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """Synchronize FX rate + public pricing catalog atomically to disk. Returns `(summary, lt_payload)`."""
+        """Synchronize FX rate + public pricing catalog concurrently and persist atomically."""
         models: dict[str, dict[str, Any]] = {}
         canon_index: dict[str, str] = {}
         provider = ""
         errors: list[str] = []
 
-        fx_rate, fx_provider = self.fetch_usd_to_cny()
+        def _fetch_openrouter() -> tuple[Any, Exception | None]:
+            try:
+                return self._fetcher(OPENROUTER_MODELS_URL, 8.0), None
+            except Exception as exc:
+                return None, exc
 
-        try:
-            payload = self._fetcher(OPENROUTER_MODELS_URL, 8.0)
-            models, canon_index = _parse_openrouter_models(payload)
+        def _fetch_litellm() -> tuple[Any, Exception | None]:
+            try:
+                return self._fetcher(LITELLM_PRICES_URL, 8.0), None
+            except Exception as exc:
+                return None, exc
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            fx_fut = pool.submit(self.fetch_usd_to_cny)
+            or_fut = pool.submit(_fetch_openrouter)
+            lt_fut = pool.submit(_fetch_litellm)
+
+            fx_rate, fx_provider = fx_fut.result()
+            or_payload, or_err = or_fut.result()
+            lt_raw, lt_err = lt_fut.result()
+
+        if or_err is not None:
+            errors.append(f"OpenRouter: {or_err}")
+        elif or_payload is not None:
+            models, canon_index = _parse_openrouter_models(or_payload)
             if models:
                 provider = "OpenRouter"
-        except Exception as exc:
-            errors.append(f"OpenRouter: {exc}")
 
         lt_payload: dict[str, Any] | None = None
-        try:
-            raw_lt = self._fetcher(LITELLM_PRICES_URL, 8.0)
-            if isinstance(raw_lt, dict):
-                lt_payload = raw_lt
-                added_from_litellm = _merge_litellm_models(raw_lt, models, canon_index)
-                if not provider and models:
-                    provider = "LiteLLM"
-                elif provider and added_from_litellm > 0:
-                    provider = f"{provider}+LiteLLM"
-        except Exception as exc:
+        if lt_err is not None:
             if not models:
-                errors.append(f"LiteLLM: {exc}")
+                errors.append(f"LiteLLM: {lt_err}")
+        elif isinstance(lt_raw, dict):
+            lt_payload = lt_raw
+            added_from_litellm = _merge_litellm_models(lt_raw, models, canon_index)
+            if not provider and models:
+                provider = "LiteLLM"
+            elif provider and added_from_litellm > 0:
+                provider = f"{provider}+LiteLLM"
 
         if not models and fx_rate is None:
             return {"ok": False, "error": "; ".join(errors) or "无法拉取在线价格与汇率"}, None

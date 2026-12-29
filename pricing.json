@@ -1,5 +1,5 @@
 {
-  "_note": "单价单位：美元 / 百万 token（USD per 1M tokens）；默认自动同步实时汇率，也可在面板内自定义覆盖。按模型名前缀最长匹配；未匹配时回落到在线公开价或 default。",
+  "_note": "单价单位：美元 / 百万 token（USD per 1M tokens）；本文件为仓库内置默认价，请勿直接手工修改。面板内的自定义覆盖会自动保存到 pricing.local.json（已忽略 Git）。",
   "usd_to_cny": 7.25,
   "default": {
     "input_per_m": 1.25,

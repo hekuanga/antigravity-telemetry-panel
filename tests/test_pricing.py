@@ -217,6 +217,66 @@ class PricingCatalogTests(unittest.TestCase):
             self.assertEqual(cat_offline.resolve_usd_to_cny(), (7.05, "online"))
             self.assertEqual(cat_offline.resolve("gemini-2.5-pro")["source"], "online")
 
+    def test_separate_user_override_file_delete_and_reset_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            builtin_path = tdir / "pricing.json"
+            user_path = tdir / "pricing.local.json"
+            online_path = tdir / "online_prices.json"
+            builtin_path.write_text(
+                json.dumps({
+                    "usd_to_cny": 7.25,
+                    "default": {"input_per_m": 1.0, "cache_read_per_m": 0.1, "output_per_m": 8.0},
+                    "models": {
+                        "gemini-4-neon": {"input_per_m": 3.0, "cache_read_per_m": 0.15, "output_per_m": 15.0},
+                        "gemini-2.5-pro": {"input_per_m": 1.25, "cache_read_per_m": 0.125, "output_per_m": 10.0},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            online_path.write_text(
+                json.dumps({
+                    "usdToCny": 6.95,
+                    "models": {
+                        "gemini-2.5-pro": {"input_per_m": 1.1, "cache_read_per_m": 0.11, "output_per_m": 9.0},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cat = pricing.PricingCatalog(builtin_path, online_path, user_pricing_path=user_path)
+
+            # Without user override: online beats builtin for listed models, builtin serves unlisted models
+            self.assertEqual(cat.resolve("gemini-2.5-pro")["source"], "online")
+            self.assertEqual(cat.resolve("gemini-4-neon")["source"], "builtin")
+            self.assertEqual(cat.resolve_usd_to_cny(), (6.95, "online"))
+
+            # Save override writes only to pricing.local.json, leaving pricing.json untouched
+            builtin_before = builtin_path.read_text(encoding="utf-8")
+            cat.save_override({
+                "modelKey": "gemini-2.5-pro",
+                "inputPerM": 2.2,
+                "cacheReadPerM": 0.22,
+                "outputPerM": 12.0,
+                "usdToCny": 6.5,
+                "customRate": True,
+            })
+            self.assertEqual(builtin_path.read_text(encoding="utf-8"), builtin_before)
+            self.assertTrue(user_path.is_file())
+            self.assertEqual(cat.resolve("gemini-2.5-pro")["source"], "local")
+            self.assertTrue(cat.resolve("gemini-2.5-pro")["is_user_override"])
+            self.assertEqual(len(cat.list_user_overrides()), 1)
+            self.assertEqual(cat.resolve_usd_to_cny(), (6.5, "custom"))
+
+            # Delete override reverts to online; reset_custom_rate reverts to online FX
+            del_res = cat.delete_override("gemini-2.5-pro")
+            self.assertTrue(del_res["deleted"])
+            self.assertEqual(cat.resolve("gemini-2.5-pro")["source"], "online")
+            self.assertEqual(cat.list_user_overrides(), [])
+
+            rate_res = cat.reset_custom_rate()
+            self.assertEqual(rate_res["rateSource"], "online")
+            self.assertEqual(cat.resolve_usd_to_cny(), (6.95, "online"))
+
 
 if __name__ == "__main__":
     unittest.main()
