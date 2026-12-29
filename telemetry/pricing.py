@@ -23,6 +23,7 @@ FX_PRIMARY_URL = "https://open.er-api.com/v6/latest/USD"
 FX_FALLBACK_URL = "https://api.frankfurter.app/latest?from=USD&to=CNY"
 AUTO_SYNC_INTERVAL_S = 24 * 3600
 AUTO_SYNC_DELAY_S = 12.0
+AUTO_SYNC_RETRY_COOLDOWN_S = 600.0
 
 DEFAULT_USD_TO_CNY = 7.25
 DEFAULT_MODEL_PRICING: dict[str, Any] = {
@@ -531,16 +532,19 @@ class PricingCatalog:
         user_pricing_path: Path | str | None = None,
         auto_sync_interval_s: float = AUTO_SYNC_INTERVAL_S,
         auto_sync_delay_s: float = AUTO_SYNC_DELAY_S,
+        auto_sync_retry_cooldown_s: float = AUTO_SYNC_RETRY_COOLDOWN_S,
         fetcher: Callable[[str, float], Any] | None = None,
     ) -> None:
         self._auto_sync_interval_s = float(auto_sync_interval_s)
         self._auto_sync_delay_s = float(auto_sync_delay_s)
+        self._auto_sync_retry_cooldown_s = float(auto_sync_retry_cooldown_s)
         self._fetcher = fetcher if fetcher is not None else default_fetch_json
 
         self._lock = threading.RLock()
         self._auto_sync_lock = threading.Lock()
         self._sync_exec_lock = threading.Lock()
-        self._auto_sync_started = False
+        self._auto_sync_in_flight = False
+        self._auto_sync_last_attempt_ts = 0.0
 
         base_path = Path(pricing_path)
         self._local_cache = JsonFileCache(base_path, _build_cfg_model_index)
@@ -1045,16 +1049,23 @@ class PricingCatalog:
         }
 
     def maybe_trigger_background_sync(self) -> None:
-        """Schedule delayed background sync of online FX/prices once per 24h without contending startup."""
+        """Schedule delayed background sync of online FX/prices once per 24h, retrying after cooldown on failure."""
         online_cfg, _, _ = self._online_cache.load()
         synced_at_ms = int((online_cfg or {}).get("syncedAt") or 0)
         has_fx = float((online_cfg or {}).get("usdToCny") or 0) > 0
-        if synced_at_ms > 0 and has_fx and (time.time() - synced_at_ms / 1000.0) < self._auto_sync_interval_s:
+        now = time.time()
+        if synced_at_ms > 0 and has_fx and (now - synced_at_ms / 1000.0) < self._auto_sync_interval_s:
             return
         with self._auto_sync_lock:
-            if self._auto_sync_started:
+            if self._auto_sync_in_flight:
                 return
-            self._auto_sync_started = True
+            if (
+                self._auto_sync_last_attempt_ts > 0
+                and (now - self._auto_sync_last_attempt_ts) < self._auto_sync_retry_cooldown_s
+            ):
+                return
+            self._auto_sync_in_flight = True
+            self._auto_sync_last_attempt_ts = now
 
         def _worker() -> None:
             try:
@@ -1066,6 +1077,10 @@ class PricingCatalog:
                 self.sync_catalog()
             except Exception:
                 pass
+            finally:
+                with self._auto_sync_lock:
+                    self._auto_sync_in_flight = False
+                    self._auto_sync_last_attempt_ts = time.time()
 
         timer = threading.Timer(self._auto_sync_delay_s, _worker)
         timer.daemon = True

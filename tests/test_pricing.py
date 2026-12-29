@@ -301,6 +301,52 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertEqual(res["source"], "builtin")
         self.assertEqual(res["input_per_m"], 1.5)
 
+    def test_background_sync_retries_after_cooldown_and_resyncs_when_stale(self) -> None:
+        import time
+
+        calls = 0
+
+        def flaky_fetcher(url: str, _timeout: float) -> Any:
+            nonlocal calls
+            if url == pricing.FX_PRIMARY_URL:
+                calls += 1
+            if calls <= 1:
+                raise RuntimeError("temporary network failure")
+            if url == pricing.FX_PRIMARY_URL:
+                return {"rates": {"CNY": 6.91}}
+            if url == pricing.OPENROUTER_MODELS_URL:
+                return {"data": []}
+            if url == pricing.LITELLM_PRICES_URL:
+                return {}
+            raise RuntimeError("unused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cat = pricing.PricingCatalog(
+                tdir / "pricing.json",
+                tdir / "online_prices.json",
+                auto_sync_interval_s=0.15,
+                auto_sync_delay_s=0.01,
+                auto_sync_retry_cooldown_s=0.05,
+                fetcher=flaky_fetcher,
+            )
+            cat.maybe_trigger_background_sync()
+            time.sleep(0.05)
+            # Inside retry cooldown -> should not trigger second attempt yet
+            self.assertEqual(calls, 1)
+            time.sleep(0.06)
+            cat.maybe_trigger_background_sync()
+            time.sleep(0.08)
+            self.assertGreaterEqual(calls, 2)
+            self.assertEqual(cat.resolve_usd_to_cny(), (6.91, "online"))
+
+            # After interval expires, background sync triggers again
+            prev_calls = calls
+            time.sleep(0.16)
+            cat.maybe_trigger_background_sync()
+            time.sleep(0.08)
+            self.assertGreater(calls, prev_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
