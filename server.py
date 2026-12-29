@@ -24,6 +24,7 @@ PRICING_PATH = PLUGIN_ROOT / "pricing.json"
 USER_PRICING_PATH = PLUGIN_ROOT / "pricing.local.json"
 ONLINE_PRICING_PATH = PLUGIN_ROOT / "online_prices.json"
 SETTINGS_PATH = PLUGIN_ROOT / "settings.json"
+ACTIVE_CONV_PATH = PLUGIN_ROOT / ".active_conv.json"
 APP_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity"))
 APP_URI = "ui://telemetry/panel.html"
 
@@ -33,7 +34,12 @@ PRICING_CATALOG = PricingCatalog(
     user_pricing_path=USER_PRICING_PATH,
 )
 SETTINGS_STORE = SettingsStore(SETTINGS_PATH)
-TELEMETRY_STORE = TelemetryStore(APP_DATA_DIR, PRICING_CATALOG, SETTINGS_STORE)
+TELEMETRY_STORE = TelemetryStore(
+    APP_DATA_DIR,
+    PRICING_CATALOG,
+    SETTINGS_STORE,
+    active_conv_path=ACTIVE_CONV_PATH,
+)
 
 _STDOUT_LOCK = threading.Lock()
 _ASYNC_TOOLS = {"sync_online_pricing"}
@@ -71,6 +77,7 @@ TOOLS = [
             "properties": {
                 "conversationId": {"type": "string"},
                 "fullSteps": {"type": "boolean"},
+                "statsRange": {"type": "string"},
             },
         },
         "_meta": {
@@ -108,6 +115,7 @@ TOOLS = [
                 "cardStyle": {"type": "string"},
                 "pageSize": {"type": "integer"},
                 "includeSubagents": {"type": "boolean"},
+                "lockSidePaneConv": {"type": "boolean"},
                 "dailyBudgetCny": {"type": "number"},
                 "turnBudgetCny": {"type": "number"},
             },
@@ -297,6 +305,7 @@ def handle_request(
             snap = TELEMETRY_STORE.collect_snapshot(
                 args.get("conversationId"),
                 full_steps=bool(args.get("fullSteps")),
+                stats_range=str(args.get("statsRange") or "today"),
             )
             summary = (
                 f"{snap.get('turns', 0)}轮{snap.get('steps', 0)}步 · "

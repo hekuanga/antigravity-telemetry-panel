@@ -261,11 +261,134 @@ class TelemetryStoreTests(unittest.TestCase):
             self.assertAlmostEqual(snap["sessionCostCny"], snap["mainSessionCostCny"] + 10.0, places=3)
 
             # Disabling includeSubagents excludes child from sessionCostCny while keeping subagentCostCny visible
+            # With includeSubagents enabled, token split & modelBreakdown reconcile tightly with sessionCostCny
+            self.assertEqual(snap["totalIn"] + snap["totalCache"] + snap["totalOut"], snap["totalTokens"])
+            self.assertAlmostEqual(
+                sum(m["costCny"] for m in snap["modelBreakdown"]),
+                snap["sessionCostCny"],
+                places=2,
+            )
+            self.assertEqual(len(snap["subagents"]), 1)
+            self.assertEqual(snap["subagents"][0]["id"], "child_1")
+
+            # Drilling into the subagent returns parent return-navigation metadata
+            snap_child = store.collect_snapshot("child_1")
+            self.assertEqual(snap_child["parentConversationId"], "parent_1")
+            self.assertEqual(snap_child["parentTitle"], "父会话")
+
             settings.update_ui_preferences({"includeSubagents": False, "dailyBudgetCny": 25.5})
             snap_main_only = store.collect_snapshot("parent_1")
             self.assertAlmostEqual(snap_main_only["sessionCostCny"], snap_main_only["mainSessionCostCny"], places=3)
             self.assertAlmostEqual(snap_main_only["subagentCostCny"], 10.0, places=3)
             self.assertEqual(snap_main_only["uiPreferences"]["dailyBudgetCny"], 25.5)
+
+    def test_period_totals_active_sync_running_flag_and_hook_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = PricingCatalog(root / "pricing.json", root / "online.json")
+            settings = SettingsStore(root / "settings.json")
+            active_hint = root / ".active_conv.json"
+            cat.save_override({
+                "usdToCny": 10.0,
+                "customRate": True,
+                "modelKey": "gemini-test",
+                "inputPerM": 1.0,
+                "cacheReadPerM": 0.0,
+                "outputPerM": 0.0,
+            })
+
+            now = time.time()
+            now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            two_days_ago_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400 * 2))
+            conv_dir = root / "brain" / "conv_p" / ".system_generated" / "logs"
+            conv_dir.mkdir(parents=True)
+            tx = conv_dir / "transcript.jsonl"
+            tx.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "周期统计", "created_at": now_utc}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0, "status": "DONE", "created_at": two_days_ago_utc}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 0, "status": "DONE", "created_at": now_utc}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self._init_db(
+                root / "conversation_summaries.db",
+                [("conv_p", "周期统计", "CASCADE_RUN_STATUS_RUNNING", 1, now_utc, 0, 0, "")],
+            )
+            active_hint.write_text(
+                json.dumps({"conversationId": "conv_p", "userStepIdx": 0, "userTs": now, "updatedAt": now}),
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(root, cat, settings, active_conv_path=active_hint)
+            snap1 = store.collect_snapshot("conv_p", stats_range="7d")
+            self.assertAlmostEqual(snap1["todayCostCny"], 1.0, places=3)
+            self.assertEqual(snap1["periodStats"]["range"], "7d")
+            self.assertEqual(len(snap1["periodStats"]["dailyTrend"]), 7)
+            self.assertAlmostEqual(snap1["periodStats"]["costCny"], 2.0, places=3)
+            self.assertTrue(snap1["conversations"][0]["isRunning"])
+            self.assertTrue(snap1["hookStatus"]["active"])
+
+            # Immediately appending a new step to the active conversation invalidates todayCostCny without waiting 5s
+            with tx.open("a", encoding="utf-8") as fp:
+                fp.write(
+                    json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 200_000, "cache_read_tokens": 0, "output_tokens": 0, "status": "DONE", "created_at": now_utc}) + "\n"
+                )
+            os.utime(tx, (now + 2, now + 2))
+            snap2 = store.collect_snapshot("conv_p", stats_range="month")
+            self.assertAlmostEqual(snap2["todayCostCny"], 3.0, places=3)
+            self.assertEqual(snap2["periodStats"]["range"], "month")
+            self.assertGreaterEqual(len(snap2["periodStats"]["dailyTrend"]), 1)
+
+    def test_auto_follow_tracks_fresh_transcript_and_hook_hint_ahead_of_stale_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = PricingCatalog(root / "pricing.json", root / "online.json")
+            settings = SettingsStore(root / "settings.json")
+            active_hint = root / ".active_conv.json"
+
+            now = time.time()
+            old_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 600))
+            mid_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
+            fresh_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 2))
+
+            brain = root / "brain"
+            for cid in ("conv_a", "conv_b"):
+                (brain / cid / ".system_generated" / "logs").mkdir(parents=True)
+
+            tx_a = brain / "conv_a" / ".system_generated" / "logs" / "transcript.jsonl"
+            tx_a.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "会话A", "created_at": mid_utc}) + "\n",
+                encoding="utf-8",
+            )
+            tx_b = brain / "conv_b" / ".system_generated" / "logs" / "transcript.jsonl"
+            tx_b.write_text(
+                json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "会话B", "created_at": fresh_utc}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tx_a, (now - 120, now - 120))
+            os.utime(tx_b, (now - 1, now - 1))
+
+            # SQLite still reports conv_b as stale (old_utc < mid_utc)
+            self._init_db(
+                root / "conversation_summaries.db",
+                [
+                    ("conv_a", "会话A", "CASCADE_RUN_STATUS_IDLE", 0, mid_utc, 0, 0, ""),
+                    ("conv_b", "会话B", "CASCADE_RUN_STATUS_IDLE", 0, old_utc, 0, 0, ""),
+                ],
+            )
+            store = TelemetryStore(root, cat, settings, active_conv_path=active_hint)
+            # Even with stale DB and no hint yet, fresh transcript USER_EXPLICIT makes conv_b win immediately
+            snap = store.collect_snapshot()
+            self.assertEqual(snap["conversationId"], "conv_b")
+
+            # Hook active hint pushes conv_a to #1 immediately when user sends a new turn there
+            active_hint.write_text(
+                json.dumps({"conversationId": "conv_a", "userStepIdx": 1, "userTs": now + 1.0, "updatedAt": now + 1.0}),
+                encoding="utf-8",
+            )
+            snap_hint = store.collect_snapshot()
+            self.assertEqual(snap_hint["conversationId"], "conv_a")
 
 
 if __name__ == "__main__":
