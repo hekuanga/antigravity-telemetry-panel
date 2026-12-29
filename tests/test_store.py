@@ -340,6 +340,21 @@ class TelemetryStoreTests(unittest.TestCase):
             self.assertEqual(snap2["periodStats"]["range"], "month")
             self.assertGreaterEqual(len(snap2["periodStats"]["dailyTrend"]), 1)
 
+            # Subagent transcript update immediately updates todayCostCny without waiting 5s
+            child_dir = root / "brain" / "child_p" / ".system_generated" / "logs"
+            child_dir.mkdir(parents=True)
+            child_tx = child_dir / "transcript.jsonl"
+            child_tx.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-test", "input_tokens": 50_000, "cache_read_tokens": 0, "output_tokens": 0, "status": "DONE", "created_at": now_utc}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(child_tx, (now + 3, now + 3))
+            snap3 = store.collect_snapshot("conv_p", stats_range="today")
+            self.assertAlmostEqual(snap3["todayCostCny"], 3.5, places=3)
+            self.assertIn("pricing", snap3["modelBreakdown"][0])
+            self.assertEqual(snap3["modelBreakdown"][0]["pricing"]["inputPerM"], 1.0)
+            self.assertEqual(snap3["modelBreakdown"][0]["pricing"]["source"], "local")
+
     def test_auto_follow_tracks_fresh_transcript_and_hook_hint_ahead_of_stale_db(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

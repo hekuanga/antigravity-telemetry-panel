@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from telemetry.pricing import PricingCatalog, calc_cost_usd
+from telemetry.pricing import PricingCatalog, calc_cost_usd, suggest_model_key, tiers_to_camel
 from telemetry.timing import (
     JsonFileCache,
     compute_turn_metrics,
@@ -663,25 +663,25 @@ class TelemetryStore:
         range_start_ts = start_dt.timestamp()
 
         p_sig, o_sig = self._pricing.signatures()
-        cache_sig = (norm_range, day_key, p_sig, o_sig, round(float(usd_to_cny), 6), active_file_sig)
+        convs = scanned_convs if scanned_convs is not None else self.scan_brain_transcripts()
+        resolved_db = db_map if db_map is not None else self.read_conv_db_map()
+        titles = title_map or {}
+        range_files_sig = tuple(
+            (cid, mtime_ns, size, (resolved_db.get(cid) or {}).get("title") or "")
+            for cid, _, mtime, mtime_ns, size in convs
+            if mtime >= range_start_ts
+        )
+        cache_sig = (norm_range, day_key, p_sig, o_sig, round(float(usd_to_cny), 6), range_files_sig)
 
         with self._lock:
             entry = self._period_cache.get(norm_range)
-            if (
-                entry is not None
-                and entry.get("sig") == cache_sig
-                and (now - float(entry.get("ts") or 0.0)) < 5.0
-            ):
+            if entry is not None and entry.get("sig") == cache_sig:
                 return entry["data"]
 
         total_cost_usd = 0.0
         total_tokens = 0
         root_groups: dict[str, dict[str, Any]] = {}
         trend_buckets: dict[str, list[Any]] = {}
-
-        convs = scanned_convs if scanned_convs is not None else self.scan_brain_transcripts()
-        resolved_db = db_map if db_map is not None else self.read_conv_db_map()
-        titles = title_map or {}
 
         for cid, tx, mtime, mtime_ns, size in convs:
             if mtime < range_start_ts:
@@ -914,12 +914,18 @@ class TelemetryStore:
                         try:
                             with tx_path.open("r", encoding="utf-8", errors="replace") as fp:
                                 head = []
-                                for _ in range(5):
+                                for _ in range(20):
                                     ln = fp.readline()
                                     if not ln:
                                         break
                                     try:
-                                        head.append(json.loads(ln))
+                                        parsed = json.loads(ln)
+                                        head.append(parsed)
+                                        if (
+                                            parsed.get("type") == "USER_INPUT"
+                                            and parsed.get("source") == "USER_EXPLICIT"
+                                        ):
+                                            break
                                     except Exception:
                                         pass
                                 title = extract_title(head, cid)
@@ -1170,6 +1176,10 @@ class TelemetryStore:
             m_prompt = ms["inTok"] + ms["cacheTok"]
             m_total = m_prompt + ms["outTok"]
             m_share = (ms["costUsd"] / eff_session_usd * 100.0) if eff_session_usd > 0 else 0.0
+            mp = resolved_models.get(ms["model"])
+            if mp is None:
+                mp = self._pricing.resolve(ms["model"])
+                resolved_models[ms["model"]] = mp
             model_breakdown.append({
                 "model": ms["model"],
                 "steps": ms["steps"],
@@ -1180,6 +1190,18 @@ class TelemetryStore:
                 "cachePct": round((ms["cacheTok"] / m_prompt * 100.0), 1) if m_prompt > 0 else 0.0,
                 "costCny": round(ms["costUsd"] * usd_to_cny, 4),
                 "costSharePct": round(m_share, 1),
+                "pricing": {
+                    "inputPerM": mp["input_per_m"],
+                    "cacheReadPerM": mp["cache_read_per_m"],
+                    "outputPerM": mp["output_per_m"],
+                    "contextWindow": mp["context_window"],
+                    "tiers": tiers_to_camel(mp.get("tiers") or []),
+                    "providerName": mp.get("provider_name") or "",
+                    "providerOfficial": bool(mp.get("provider_official")),
+                    "source": mp["source"],
+                    "matchedKey": mp["matchedKey"],
+                    "suggestedKey": suggest_model_key(ms["model"]),
+                },
             })
 
         subagents_out: list[dict[str, Any]] = [
