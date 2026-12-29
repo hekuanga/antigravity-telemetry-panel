@@ -46,6 +46,16 @@ if (-not (Test-Path $serverPath)) {
     exit 1
 }
 
+$resolvedRepo = [System.IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\', '/')
+$resolvedTarget = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\', '/')
+if ($resolvedRepo -ieq $resolvedTarget) {
+    Write-Host "检测到当前仓库目录就是目标插件目录: $resolvedTarget" -ForegroundColor Yellow
+    Write-Host "为避免覆写受 Git 追踪的 plugin.json / mcp_config.json / hooks.json，已跳过写入。"
+    Write-Host "当前检测到的 Python 命令: $pyHookPrefix（如与 mcp_config.json / hooks.json 中的 python 不一致，请按需手动修改。）"
+    Write-Host "下一步: 在 Antigravity 设置 -> MCP Servers 中刷新 telemetry-panel_monitor（或重启客户端），然后在右侧栏 + 菜单或左侧 Plugins 打开「用量监控」。"
+    exit 0
+}
+
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
 $pluginJson = @{
