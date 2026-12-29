@@ -15,16 +15,18 @@ import {
   fmtTok,
   rateSourceLabel,
 } from './store.ts';
-import type { MainTab, ModuleId, OnlineSyncResultPayload, Snapshot } from './store.ts';
+import type { MainTab, ModuleId, OnlineSyncResultPayload, Snapshot, StatsRange } from './store.ts';
 import {
   formatPricingStatusText,
   formatTierSummaryText,
+  renderDiagCardHtml,
   renderDrawerModelInfoHtml,
   renderLocalOverridesHtml,
   renderMainContentHtml,
   renderModuleOrderListHtml,
   renderProviderMenuHtml,
   renderProviderTriggerHtml,
+  renderSessionModelsHtml,
   renderShellHtml,
   renderTierEditorHtml,
   renderTipHtml,
@@ -36,13 +38,37 @@ const store = new PanelStore();
 let pollTimer: number | null = null;
 let liveTimer: number | null = null;
 let lastFocusRefreshAt = 0;
+let lastHoverRefreshAt = 0;
 let inFlight = false;
+let pendingRefresh = false;
 let pendingFullSteps = false;
 let lastReqWasFull = false;
 let shellMounted = false;
 let lastContentSig = '';
 let lastContentClass = '';
 let lastOverridesHtml = '';
+let lastSessionModelsHtml = '';
+let lastDiagHtml = '';
+let pointerDownInContent = false;
+let pointerDownReleaseTimer: number | null = null;
+let deferredSnap: Snapshot | null = null;
+const fetchWaiters: Array<() => void> = [];
+
+function releasePointerGuard(): void {
+  if (pointerDownReleaseTimer !== null) {
+    window.clearTimeout(pointerDownReleaseTimer);
+    pointerDownReleaseTimer = null;
+  }
+  if (!pointerDownInContent) return;
+  pointerDownInContent = false;
+  if (deferredSnap !== null) {
+    const next = deferredSnap;
+    deferredSnap = null;
+    window.setTimeout(() => {
+      if (!pointerDownInContent) render(next);
+    }, 0);
+  }
+}
 
 const cleanupCallbacks: Array<() => void> = [];
 
@@ -202,6 +228,7 @@ function persistUiPreferences(): void {
         cardStyle: uiPrefs.cardStyle,
         pageSize: uiPrefs.pageSize,
         includeSubagents: uiPrefs.includeSubagents,
+        lockSidePaneConv: uiPrefs.lockSidePaneConv,
         dailyBudgetCny: uiPrefs.dailyBudgetCny,
         turnBudgetCny: uiPrefs.turnBudgetCny,
       },
@@ -329,10 +356,11 @@ function syncNavBadges(snap: Snapshot | null): void {
   }
   const tabSettingsBadge = document.getElementById('tabSettingsBadge');
   if (tabSettingsBadge) {
+    const hasRealModel = Boolean(snap?.model && snap.model !== 'unknown');
     if (store.pricingDraft.dirty) {
       tabSettingsBadge.textContent = '未保存';
       tabSettingsBadge.className = 'tab-badge warn';
-    } else if (snap?.activePricing?.source === 'default') {
+    } else if (hasRealModel && snap?.activePricing?.source === 'default') {
       tabSettingsBadge.textContent = '默认价';
       tabSettingsBadge.className = 'tab-badge warn';
     } else {
@@ -373,6 +401,15 @@ function syncPricingDrawerFromStore(snap: Snapshot | null): void {
   if (modelInfo && snap) {
     modelInfo.innerHTML = renderDrawerModelInfoHtml(snap);
   }
+  const sessModelsWrap = document.getElementById('sessionModelsWrap');
+  if (sessModelsWrap) {
+    const nextSmHtml = snap ? renderSessionModelsHtml(snap, store.pricingDraft.modelKey) : '';
+    sessModelsWrap.classList.toggle('hidden', nextSmHtml === '');
+    if (nextSmHtml !== lastSessionModelsHtml) {
+      sessModelsWrap.innerHTML = nextSmHtml;
+      lastSessionModelsHtml = nextSmHtml;
+    }
+  }
   syncTierSummaryText();
   syncTierEditorUi();
   syncProviderSelectUi();
@@ -406,6 +443,7 @@ function syncSettingsLayoutUi(): void {
   setCb('optFullCols', uiPrefs.recordCols === 'full');
   setCb('optCardBorder', uiPrefs.cardStyle === 'cards');
   setCb('optIncludeSubagents', uiPrefs.includeSubagents);
+  setCb('optLockSidePaneConv', uiPrefs.lockSidePaneConv);
 
   const intervalInput = document.getElementById('intervalInput') as HTMLInputElement | null;
   if (intervalInput && document.activeElement !== intervalInput) {
@@ -427,6 +465,15 @@ function syncSettingsLayoutUi(): void {
   if (turnBudgetInput && document.activeElement !== turnBudgetInput) {
     turnBudgetInput.value = uiPrefs.turnBudgetCny > 0 ? String(uiPrefs.turnBudgetCny) : '';
   }
+
+  const diagCard = document.getElementById('diagCard');
+  if (diagCard) {
+    const nextDiag = renderDiagCardHtml(store.latestSnap);
+    if (nextDiag !== lastDiagHtml) {
+      diagCard.innerHTML = nextDiag;
+      lastDiagHtml = nextDiag;
+    }
+  }
 }
 
 function syncToolbar(snap: Snapshot | null): void {
@@ -435,18 +482,27 @@ function syncToolbar(snap: Snapshot | null): void {
     const convs = snap.conversations || [];
     const autoLabel =
       !store.selectedConvId && snap.title ? `自动跟随：${snap.title}` : '自动跟随最近交互会话';
-    const sig = `${autoLabel}|${store.selectedConvId}|${convs.map((c) => `${c.id}:${c.title}`).join('|')}`;
+    const sig = `${autoLabel}|${store.selectedConvId}|${convs.map((c) => `${c.id}:${c.isRunning ? 1 : 0}:${c.title}`).join('|')}`;
     if (sig !== store.lastConvSig) {
       store.lastConvSig = sig;
       select.innerHTML = [
         `<option value="" ${store.selectedConvId === '' ? 'selected' : ''}>${esc(autoLabel)}</option>`,
         ...convs.map(
-          (c) => `<option value="${esc(c.id)}" ${store.selectedConvId === c.id ? 'selected' : ''}>${esc(c.title)}</option>`,
+          (c) =>
+            `<option value="${esc(c.id)}" ${store.selectedConvId === c.id ? 'selected' : ''}>${c.isRunning ? '● ' : ''}${esc(c.title)}</option>`,
         ),
       ].join('');
       select.value = store.selectedConvId;
     }
   }
+  document.getElementById('unlockConvBtn')?.classList.toggle('hidden', !store.selectedConvId);
+
+  const navTabs = document.querySelector('.nav-tabs');
+  navTabs?.classList.toggle('wide-mode', store.isWideLayout);
+  const tabDetailEl = document.getElementById('tabDetail');
+  if (tabDetailEl) tabDetailEl.classList.toggle('hidden', store.isWideLayout);
+  const tabLiveEl = document.getElementById('tabLive');
+  if (tabLiveEl) tabLiveEl.textContent = store.isWideLayout ? '看板' : '实时';
 
   const autoBtn = document.getElementById('autoBtn');
   if (autoBtn) {
@@ -553,6 +609,11 @@ function render(snap: Snapshot | null): void {
     '$1$2',
   );
   const domChanged = nextSig !== lastContentSig;
+  if (domChanged && pointerDownInContent) {
+    deferredSnap = snap;
+    return;
+  }
+  deferredSnap = null;
   if (domChanged) {
     content.innerHTML = nextHtml;
     lastContentSig = nextSig;
@@ -620,11 +681,19 @@ function ensureShell(): void {
   });
   root.addEventListener('pointerdown', (e) => {
     hideTip();
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('#content')) {
+      pointerDownInContent = true;
+      if (pointerDownReleaseTimer !== null) window.clearTimeout(pointerDownReleaseTimer);
+      pointerDownReleaseTimer = window.setTimeout(releasePointerGuard, 600);
+    }
     if (store.pricingDraft.providerMenuOpen) {
-      const target = e.target as HTMLElement | null;
       if (!target?.closest('#providerSelectBox')) closeProviderMenu();
     }
   });
+  addManagedListener(window, 'pointerup', releasePointerGuard);
+  addManagedListener(window, 'pointercancel', releasePointerGuard);
+  addManagedListener(window, 'blur', releasePointerGuard);
 
   addManagedListener(
     window,
@@ -664,7 +733,19 @@ function ensureShell(): void {
         hideTip();
         store.selectConversation(targetCid);
         switchMainTab('live');
-        void fetchSnapshot();
+        syncToolbar(store.latestSnap);
+        void fetchSnapshot(false, true);
+      }
+      return;
+    }
+
+    const rangeEl = (e.target as HTMLElement | null)?.closest('[data-stats-range]') as HTMLElement | null;
+    if (rangeEl) {
+      const nextRange = rangeEl.getAttribute('data-stats-range') as StatsRange | null;
+      if (nextRange && store.setStatsRange(nextRange)) {
+        hideTip();
+        render(store.latestSnap);
+        void fetchSnapshot(false, true);
       }
       return;
     }
@@ -675,6 +756,7 @@ function ensureShell(): void {
     if (action === 'tab-steps') {
       store.detailTab = 'steps';
       render(store.latestSnap);
+      if (store.latestSnap?.recentStepsTruncated) void fetchSnapshot(true, true);
     } else if (action === 'tab-models') {
       store.detailTab = 'models';
       render(store.latestSnap);
@@ -682,24 +764,38 @@ function ensureShell(): void {
       store.detailTab = 'today';
       render(store.latestSnap);
     } else if (action === 'retry-poll') {
-      void fetchSnapshot();
-    } else if (action === 'export-md' || action === 'export-csv') {
+      void fetchSnapshot(false, true);
+    } else if (action === 'export-md') {
       if (store.latestSnap && !store.latestSnap.empty) {
-        const payload =
-          action === 'export-md'
-            ? buildMarkdownSummary(store.latestSnap)
-            : buildStepsCsv(store.latestSnap);
         const origLabel = actionEl.textContent || '';
-        void copyTextToClipboard(payload).then((ok) => {
+        void copyTextToClipboard(buildMarkdownSummary(store.latestSnap)).then((ok) => {
           actionEl.textContent = ok ? '已复制' : '失败';
           window.setTimeout(() => {
             if (actionEl.isConnected) actionEl.textContent = origLabel;
           }, 1400);
         });
       }
+    } else if (action === 'export-csv') {
+      if (store.latestSnap && !store.latestSnap.empty) {
+        const origLabel = actionEl.textContent || '';
+        void (async () => {
+          if (store.latestSnap?.recentStepsTruncated) {
+            actionEl.textContent = '加载中…';
+            await fetchSnapshot(true, true);
+          }
+          if (!store.latestSnap || store.latestSnap.empty) return;
+          const payload = buildStepsCsv(store.latestSnap, store.onlyCurrentTurn);
+          const count = Math.max(0, payload.split('\n').length - 1);
+          const ok = await copyTextToClipboard(payload);
+          actionEl.textContent = ok ? `已复制 ${count} 条` : '失败';
+          window.setTimeout(() => {
+            if (actionEl.isConnected) actionEl.textContent = origLabel;
+          }, 1600);
+        })();
+      }
     } else if (action === 'toggle-only-turn') {
       const { needsFullFetch } = store.toggleOnlyCurrentTurn();
-      if (needsFullFetch) void fetchSnapshot(true);
+      if (needsFullFetch) void fetchSnapshot(true, true);
       render(store.latestSnap);
     } else if (action === 'page-prev') {
       if (store.recordsPage > 1) {
@@ -708,11 +804,26 @@ function ensureShell(): void {
       }
     } else if (action === 'page-next') {
       const { needsFullFetch } = store.setPage(store.recordsPage + 1);
-      if (needsFullFetch) void fetchSnapshot(true);
+      if (needsFullFetch) void fetchSnapshot(true, true);
       render(store.latestSnap);
     } else if (action === 'goto-detail') {
       store.detailTab = 'steps';
-      switchMainTab('detail');
+      if (store.isWideLayout) render(store.latestSnap);
+      else switchMainTab('detail');
+    } else if (action === 'goto-models') {
+      store.detailTab = 'models';
+      if (store.isWideLayout) render(store.latestSnap);
+      else switchMainTab('detail');
+    } else if (action === 'goto-today') {
+      store.detailTab = 'today';
+      if (store.isWideLayout) render(store.latestSnap);
+      else switchMainTab('detail');
+    } else if (action === 'goto-pricing') {
+      switchMainTab('settings');
+      window.requestAnimationFrame(() => {
+        document.getElementById('pricingCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        document.getElementById('pModelKey')?.focus();
+      });
     } else if (action === 'goto-settings') {
       switchMainTab('settings');
     } else if (action === 'restore-balanced') {
@@ -749,8 +860,8 @@ function ensureShell(): void {
       return;
     }
     if (target?.classList.contains('nav-tab')) {
-      const order: MainTab[] = ['live', 'detail', 'settings'];
-      const curIdx = order.indexOf(store.activeTab);
+      const order: MainTab[] = store.isWideLayout ? ['live', 'settings'] : ['live', 'detail', 'settings'];
+      const curIdx = Math.max(0, order.indexOf(store.activeTab));
       if (ke.key === 'ArrowRight' || ke.key === 'ArrowLeft') {
         ke.preventDefault();
         const nextIdx = (curIdx + (ke.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length;
@@ -778,7 +889,17 @@ function bindControls(): void {
   if (select) {
     select.onchange = () => {
       store.selectConversation(select.value);
-      void fetchSnapshot();
+      syncToolbar(store.latestSnap);
+      void fetchSnapshot(false, true);
+    };
+  }
+
+  const unlockBtn = document.getElementById('unlockConvBtn');
+  if (unlockBtn) {
+    unlockBtn.onclick = () => {
+      store.selectConversation('');
+      syncToolbar(store.latestSnap);
+      void fetchSnapshot(false, true);
     };
   }
 
@@ -793,7 +914,7 @@ function bindControls(): void {
   const refreshBtn = document.getElementById('refreshBtn');
   if (refreshBtn) {
     refreshBtn.onclick = () => {
-      void fetchSnapshot();
+      void fetchSnapshot(false, true);
     };
   }
 
@@ -854,7 +975,17 @@ function bindControls(): void {
       store.setIncludeSubagents(optIncludeSub.checked);
       syncSettingsLayoutUi();
       persistUiPreferences();
-      void fetchSnapshot();
+      void fetchSnapshot(false, true);
+    };
+  }
+
+  const optLockSide = document.getElementById('optLockSidePaneConv') as HTMLInputElement | null;
+  if (optLockSide) {
+    optLockSide.onchange = () => {
+      store.setLockSidePaneConv(optLockSide.checked);
+      syncSettingsLayoutUi();
+      persistUiPreferences();
+      void fetchSnapshot(false, true);
     };
   }
 
@@ -969,6 +1100,19 @@ function bindControls(): void {
     deleteOverrideBtn.onclick = () => {
       void handleDeleteOverride(store.pricingDraft.modelKey);
     };
+  }
+
+  const sessModelsWrap = document.getElementById('sessionModelsWrap');
+  if (sessModelsWrap) {
+    sessModelsWrap.addEventListener('click', (e) => {
+      const chip = (e.target as HTMLElement | null)?.closest('[data-sess-model]') as HTMLElement | null;
+      if (!chip) return;
+      const modelName = chip.getAttribute('data-sess-model') || '';
+      if (modelName) {
+        store.loadModelIntoDraft(modelName, store.latestSnap);
+        syncPricingDrawerFromStore(store.latestSnap);
+      }
+    });
   }
 
   const localOverridesWrap = document.getElementById('localOverridesWrap');
@@ -1152,10 +1296,19 @@ function bindControls(): void {
   }
 }
 
-async function fetchSnapshot(forceFull = false): Promise<void> {
+function resolveFetchWaiters(): void {
+  while (fetchWaiters.length > 0) {
+    fetchWaiters.shift()?.();
+  }
+}
+
+async function fetchSnapshot(forceFull = false, queueIfBusy = false): Promise<void> {
   if (inFlight) {
     if (forceFull) pendingFullSteps = true;
-    return;
+    if (queueIfBusy) pendingRefresh = true;
+    return await new Promise<void>((resolve) => {
+      fetchWaiters.push(resolve);
+    });
   }
   inFlight = true;
   try {
@@ -1163,6 +1316,7 @@ async function fetchSnapshot(forceFull = false): Promise<void> {
     if (store.selectedConvId) args.conversationId = store.selectedConvId;
     const wantFull = forceFull || store.needsFullSteps(store.latestSnap);
     if (wantFull) args.fullSteps = true;
+    if (store.statsRange !== 'today') args.statsRange = store.statsRange;
     lastReqWasFull = wantFull;
     const res = await app.callServerTool({
       name: 'get_telemetry_snapshot',
@@ -1180,7 +1334,13 @@ async function fetchSnapshot(forceFull = false): Promise<void> {
     inFlight = false;
     if (pendingFullSteps) {
       pendingFullSteps = false;
-      void fetchSnapshot(true);
+      pendingRefresh = false;
+      await fetchSnapshot(true);
+    } else if (pendingRefresh) {
+      pendingRefresh = false;
+      await fetchSnapshot(false);
+    } else {
+      resolveFetchWaiters();
     }
   }
 }
@@ -1206,9 +1366,18 @@ function refreshOnActivate(): void {
   if (!store.autoRefresh || !store.latestSnap) return;
   if (document.visibilityState === 'hidden') return;
   const now = Date.now();
-  if (now - lastFocusRefreshAt < 400) return;
+  if (now - lastFocusRefreshAt < 350) return;
   lastFocusRefreshAt = now;
-  void fetchSnapshot();
+  void fetchSnapshot(false, true);
+}
+
+function refreshOnHover(): void {
+  if (!store.autoRefresh || !store.latestSnap) return;
+  if (document.visibilityState === 'hidden') return;
+  const now = Date.now();
+  if (now - lastHoverRefreshAt < 800) return;
+  lastHoverRefreshAt = now;
+  void fetchSnapshot(false, true);
 }
 
 app.ontoolinput = (input) => {
@@ -1234,6 +1403,12 @@ app.onhostcontextchanged = (ctx) => {
 app.onteardown = () => {
   stopPolling();
   stopLiveTimer();
+  if (pointerDownReleaseTimer !== null) {
+    window.clearTimeout(pointerDownReleaseTimer);
+    pointerDownReleaseTimer = null;
+  }
+  pointerDownInContent = false;
+  deferredSnap = null;
   hideTip();
   while (cleanupCallbacks.length > 0) {
     const fn = cleanupCallbacks.pop();
@@ -1242,6 +1417,18 @@ app.onteardown = () => {
 };
 
 async function init(): Promise<void> {
+  const wideMq = window.matchMedia('(min-width: 920px)');
+  store.setWideLayout(wideMq.matches);
+  const onWideChange = (e: MediaQueryListEvent): void => {
+    if (store.setWideLayout(e.matches)) {
+      lastContentSig = '';
+      syncToolbar(store.latestSnap);
+      render(store.latestSnap);
+    }
+  };
+  wideMq.addEventListener('change', onWideChange);
+  registerCleanup(() => wideMq.removeEventListener('change', onWideChange));
+
   render(null);
   await app.connect();
   const ctx = app.getHostContext();
@@ -1251,6 +1438,7 @@ async function init(): Promise<void> {
   setupPolling();
   addManagedListener(window, 'focus', refreshOnActivate);
   addManagedListener(document, 'visibilitychange', refreshOnActivate);
+  addManagedListener(document.documentElement, 'pointerenter', refreshOnHover);
   const initTimer = window.setTimeout(() => {
     if (!store.latestSnap) void fetchSnapshot();
   }, 600);

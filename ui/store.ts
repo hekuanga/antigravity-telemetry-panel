@@ -69,6 +69,42 @@ export type ModuleId = 'hero' | 'context' | 'session' | 'today' | 'records';
 export type PresetId = 'minimal' | 'balanced' | 'full' | 'custom';
 export type MainTab = 'live' | 'detail' | 'settings';
 export type DetailTab = 'steps' | 'models' | 'today';
+export type StatsRange = 'today' | '7d' | 'month';
+
+export interface SubagentRow {
+  id: string;
+  title: string;
+  model: string;
+  steps: number;
+  tokens: number;
+  costCny: number;
+  inCurrentTurn: boolean;
+  isRunning: boolean;
+}
+
+export interface DailyTrendPoint {
+  date: string;
+  isoDate: string;
+  costCny: number;
+  tokens: number;
+  steps: number;
+}
+
+export interface PeriodStats {
+  range: StatsRange;
+  label: string;
+  costCny: number;
+  tokens: number;
+  conversations: number;
+  breakdown: TodayConvRow[];
+  dailyTrend: DailyTrendPoint[];
+}
+
+export interface HookStatus {
+  active: boolean;
+  lastSeenAt: number;
+  hasCurrentConvState: boolean;
+}
 
 export interface VisibleSections {
   hero: boolean;
@@ -88,6 +124,7 @@ export interface UiPreferences {
   cardStyle: 'seamless' | 'cards';
   pageSize: number;
   includeSubagents: boolean;
+  lockSidePaneConv: boolean;
   dailyBudgetCny: number;
   turnBudgetCny: number;
 }
@@ -96,6 +133,7 @@ export interface ConvOption {
   id: string;
   title: string;
   updatedAt: number;
+  isRunning?: boolean;
 }
 
 export interface ActivePricing {
@@ -164,6 +202,9 @@ export interface Snapshot {
   turnSubagentCount?: number;
   turnSubagentTokens?: number;
   turnSubagentCostCny?: number;
+  subagents?: SubagentRow[];
+  parentConversationId?: string;
+  parentTitle?: string;
   usdToCny?: number;
   rateSource?: 'custom' | 'online' | 'default';
   activePricing?: ActivePricing;
@@ -173,6 +214,8 @@ export interface Snapshot {
   todayTokens?: number;
   todayConversations?: number;
   todayBreakdown?: TodayConvRow[];
+  periodStats?: PeriodStats;
+  hookStatus?: HookStatus;
   refreshIntervalMs?: number;
   visibleSections?: Partial<VisibleSections>;
   pageSize?: number;
@@ -214,6 +257,8 @@ export interface PricingDraftState {
   ctxK: string;
   usdToCny: string;
   syncedDraftRate: number | null;
+  rateModified: boolean;
+  baseRateIsCustom: boolean;
   providers: ProviderOption[];
   selectedProviderId: string;
   tiers: PricingTier[];
@@ -262,7 +307,7 @@ export const ALL_MODULES: ModuleId[] = ['hero', 'context', 'session', 'today', '
 
 export const PRESET_DEFS: Record<
   'minimal' | 'balanced' | 'full',
-  Omit<UiPreferences, 'pageSize' | 'includeSubagents' | 'dailyBudgetCny' | 'turnBudgetCny'>
+  Omit<UiPreferences, 'pageSize' | 'includeSubagents' | 'lockSidePaneConv' | 'dailyBudgetCny' | 'turnBudgetCny'>
 > = {
   minimal: {
     preset: 'minimal',
@@ -404,7 +449,7 @@ export function buildMarkdownSummary(snap: Snapshot): string {
   return lines.join('\n');
 }
 
-export function buildStepsCsv(snap: Snapshot): string {
+export function buildStepsCsv(snap: Snapshot, onlyCurrentTurn = false): string {
   const escCsv = (v: string | number | boolean): string => {
     const s = String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -412,7 +457,10 @@ export function buildStepsCsv(snap: Snapshot): string {
   const rows = [
     ['seq', 'kind', 'createdAt', 'model', 'inTok', 'cacheTok', 'outTok', 'cachePct', 'costCny', 'tierThreshold', 'inCurrentTurn'].join(','),
   ];
-  for (const st of snap.recentSteps || []) {
+  const sourceSteps = onlyCurrentTurn
+    ? (snap.recentSteps || []).filter((st) => st.inCurrentTurn)
+    : (snap.recentSteps || []);
+  for (const st of sourceSteps) {
     rows.push(
       [
         st.seq,
@@ -503,6 +551,7 @@ export function normalizePrefs(
     cardStyle: raw?.cardStyle === 'cards' || raw?.cardStyle === 'seamless' ? raw.cardStyle : base.cardStyle,
     pageSize,
     includeSubagents: typeof raw?.includeSubagents === 'boolean' ? raw.includeSubagents : true,
+    lockSidePaneConv: typeof raw?.lockSidePaneConv === 'boolean' ? raw.lockSidePaneConv : false,
     dailyBudgetCny: clampBudgetVal(raw?.dailyBudgetCny),
     turnBudgetCny: clampBudgetVal(raw?.turnBudgetCny),
   };
@@ -537,6 +586,8 @@ function emptyPricingDraft(): PricingDraftState {
     ctxK: '',
     usdToCny: '7.25',
     syncedDraftRate: null,
+    rateModified: false,
+    baseRateIsCustom: false,
     providers: [],
     selectedProviderId: '',
     tiers: [],
@@ -567,6 +618,8 @@ export class PanelStore {
   lastConvSig = '';
   activeTab: MainTab = 'live';
   detailTab: DetailTab = 'steps';
+  statsRange: StatsRange = 'today';
+  isWideLayout = false;
   onlyCurrentTurn = false;
   recordsPage = 1;
   lastRenderedConvId = '';
@@ -581,6 +634,7 @@ export class PanelStore {
     moduleOrder: [...PRESET_DEFS.balanced.moduleOrder],
     pageSize: 0,
     includeSubagents: true,
+    lockSidePaneConv: false,
     dailyBudgetCny: 0,
     turnBudgetCny: 0,
   };
@@ -599,10 +653,26 @@ export class PanelStore {
 
   needsFullSteps(snap: Snapshot | null = this.latestSnap): boolean {
     if (this.activeTab === 'detail' || this.onlyCurrentTurn || this.recordsPage > 1) return true;
+    if (this.isWideLayout && this.activeTab !== 'settings' && this.detailTab === 'steps') return true;
     const effSize = this.getEffectivePageSize();
     if (effSize > LITE_STEPS_LIMIT) return true;
     if (snap?.recentStepsTruncated && effSize > (snap.recentSteps?.length ?? 0)) return true;
     return false;
+  }
+
+  setWideLayout(wide: boolean): boolean {
+    if (this.isWideLayout === wide) return false;
+    this.isWideLayout = wide;
+    if (wide && this.activeTab === 'detail') {
+      this.activeTab = 'live';
+    }
+    return true;
+  }
+
+  setStatsRange(range: StatsRange): boolean {
+    if (this.statsRange === range) return false;
+    this.statsRange = range;
+    return true;
   }
 
   getDisplayLiveS(baseElapsedS: number, convId: string, nowPerfMs: number = defaultNowMs()): number {
@@ -648,6 +718,7 @@ export class PanelStore {
 
   maybeAutoLockConversation(snap: Snapshot | null, isSessionBoundSurface: boolean): boolean {
     if (!snap || snap.empty || !snap.conversationId) return false;
+    if (!this.uiPrefs.lockSidePaneConv) return false;
     if (this.userChoseConvMode || this.selectedConvId) return false;
     if (!isSessionBoundSurface) return false;
     this.selectedConvId = snap.conversationId;
@@ -662,7 +733,6 @@ export class PanelStore {
     nowPerfMs: number = defaultNowMs(),
   ): { pollingChanged: boolean } {
     this.latestSnap = snap;
-    this.maybeAutoLockConversation(snap, isSessionBoundSurface);
 
     let pollingChanged = false;
     if (snap && typeof snap.refreshIntervalMs === 'number' && !this.intervalSynced) {
@@ -678,6 +748,8 @@ export class PanelStore {
       this.prefsSynced = true;
       this.uiPrefs = normalizePrefs(snap.uiPreferences, snap.visibleSections, snap.pageSize);
     }
+
+    this.maybeAutoLockConversation(snap, isSessionBoundSurface);
 
     if (snap && snap.conversationId && snap.conversationId !== this.lastRenderedConvId) {
       this.lastRenderedConvId = snap.conversationId;
@@ -838,6 +910,16 @@ export class PanelStore {
     this.prefsSynced = true;
   }
 
+  setLockSidePaneConv(value: boolean): void {
+    this.uiPrefs = { ...this.uiPrefs, lockSidePaneConv: value };
+    this.prefsSynced = true;
+    if (!value && this.autoLockedConv) {
+      this.selectedConvId = '';
+      this.autoLockedConv = false;
+      this.lastConvSig = '';
+    }
+  }
+
   setBudgetPref(which: 'dailyBudgetCny' | 'turnBudgetCny', raw: string): number {
     const clamped = clampBudgetVal(raw);
     this.uiPrefs = { ...this.uiPrefs, [which]: clamped };
@@ -974,11 +1056,37 @@ export class PanelStore {
       outputPerM: ap ? String(ap.baseOutputPerM ?? ap.outputPerM) : '',
       ctxK: winVal > 0 ? String(Math.round(winVal / 1000)) : '',
       usdToCny: String(snap.usdToCny ?? 7.25),
+      rateModified: false,
+      baseRateIsCustom: snap.rateSource === 'custom',
       tiers: ap?.tiers ? [...ap.tiers] : [],
       providerName: ap?.providerName || '',
       providerOfficial: Boolean(ap?.providerOfficial),
       statusMsg: this.pricingDraft.statusMsg,
       syncingOnline: this.pricingDraft.syncingOnline,
+    };
+  }
+
+  loadModelIntoDraft(modelName: string, snap: Snapshot | null = this.latestSnap): void {
+    const cleanRaw = modelName.trim();
+    if (!cleanRaw) return;
+    const tail = cleanRaw.includes('/') ? cleanRaw.slice(cleanRaw.lastIndexOf('/') + 1) : cleanRaw;
+    const baseKey = tail.split(':')[0].replace(/-(low|medium|high|max|minimal|thinking)$/i, '') || tail;
+    const hitOv = (snap?.localOverrides || []).find(
+      (ov) => ov.modelKey.toLowerCase() === baseKey.toLowerCase() || ov.modelKey.toLowerCase() === cleanRaw.toLowerCase(),
+    );
+    if (hitOv) {
+      this.loadOverrideIntoDraft(hitOv);
+      return;
+    }
+    this.pricingDraft = {
+      ...this.pricingDraft,
+      modelKey: baseKey,
+      providers: [],
+      selectedProviderId: '',
+      providerMenuOpen: false,
+      dirty: true,
+      errorMsg: '',
+      statusMsg: `已填入 ${baseKey}，可点「同步在线」拉取报价或手动修改后保存`,
     };
   }
 
@@ -991,6 +1099,7 @@ export class PanelStore {
     this.pricingDraft.errorMsg = '';
     if (field === 'usdToCny') {
       this.pricingDraft.syncedDraftRate = null;
+      this.pricingDraft.rateModified = true;
     }
   }
 
@@ -1054,6 +1163,7 @@ export class PanelStore {
     if (typeof sc.usdToCny === 'number' && sc.usdToCny > 0) {
       this.pricingDraft.usdToCny = String(sc.usdToCny);
       this.pricingDraft.syncedDraftRate = sc.usdToCny;
+      this.pricingDraft.rateModified = false;
       this.pricingDraft.dirty = true;
       parts.push(`实时汇率 ¥${sc.usdToCny}`);
     }
@@ -1095,6 +1205,11 @@ export class PanelStore {
     const isSyncedRate =
       this.pricingDraft.syncedDraftRate !== null &&
       Math.abs(usdToCny - this.pricingDraft.syncedDraftRate) < 0.0005;
+    const customRate = isSyncedRate
+      ? false
+      : this.pricingDraft.rateModified
+        ? true
+        : this.pricingDraft.baseRateIsCustom;
     return {
       ok: true,
       payload: {
@@ -1104,7 +1219,7 @@ export class PanelStore {
         outputPerM,
         contextWindow: Number.isFinite(ctxK) && ctxK >= 1 ? Math.round(ctxK * 1000) : undefined,
         usdToCny,
-        customRate: !isSyncedRate,
+        customRate,
         providerName: this.pricingDraft.providerName,
         providerOfficial: this.pricingDraft.providerOfficial,
         tiers: this.pricingDraft.tiers,

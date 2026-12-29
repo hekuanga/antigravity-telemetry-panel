@@ -375,6 +375,7 @@ input:focus-visible {
 [data-theme="dark"] .ctx-pct-warn { color: #fbbf24; }
 [data-theme="dark"] .ctx-pct-danger { color: #f87171; }
 .progress {
+  position: relative;
   height: 5px;
   border-radius: 999px;
   background: rgba(128, 128, 128, 0.16);
@@ -384,6 +385,21 @@ input:focus-visible {
   height: 100%;
   border-radius: 999px;
   transition: width 0.25s ease;
+}
+.tier-mark {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  background: #dc2626;
+  opacity: 0.72;
+  border-radius: 1px;
+  transform: translateX(-1px);
+  pointer-events: none;
+}
+[data-theme="dark"] .tier-mark {
+  background: #f87171;
+  opacity: 0.85;
 }
 .bar-ok { background: #10b981; }
 .bar-warn { background: #f59e0b; }
@@ -1410,6 +1426,235 @@ tr.cur-turn td:first-child { box-shadow: inset 3px 0 0 #3b82f6; }
 }
 .ov-del:hover { color: #dc2626; background: rgba(239, 68, 68, 0.1); }
 .warn-txt { color: #d97706 !important; font-weight: 600; }
+
+/* Lock/unlock, clickable jumps, alerts, subagent banner */
+.lock-btn {
+  border-color: rgba(59, 130, 246, 0.42);
+  color: #2563eb;
+  background: rgba(59, 130, 246, 0.08);
+  font-weight: 500;
+}
+[data-theme="dark"] .lock-btn {
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.14);
+}
+.clickable { cursor: pointer !important; }
+.model-pill.clickable:hover,
+.price-src.clickable:hover { filter: brightness(0.95); }
+.today-bar.clickable:hover,
+.today-solo.clickable:hover { background: var(--surface-subtle); }
+.budget-badge-warn {
+  cursor: pointer;
+  color: #b45309 !important;
+  background: rgba(245, 158, 11, 0.14) !important;
+  border-color: rgba(245, 158, 11, 0.35) !important;
+}
+.budget-badge-over {
+  cursor: pointer;
+  color: #dc2626 !important;
+  background: rgba(239, 68, 68, 0.12) !important;
+  border-color: rgba(239, 68, 68, 0.35) !important;
+}
+[data-theme="dark"] .budget-badge-warn { color: #fbbf24 !important; }
+[data-theme="dark"] .budget-badge-over { color: #f87171 !important; }
+.subagent-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  font-size: 10.5px;
+  color: var(--fg);
+}
+.subagent-section-head {
+  padding: 5px 10px 4px;
+  border-top: 1px solid var(--bd);
+  background: var(--surface-subtle);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg2);
+}
+.subagent-list { padding-top: 4px; }
+.sa-run-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #3b82f6;
+  vertical-align: middle;
+}
+
+/* Period range pills & daily trend chart */
+.range-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.05);
+  border: 1px solid var(--bd);
+}
+[data-theme="dark"] .range-pills {
+  background: rgba(255, 255, 255, 0.04);
+}
+.range-pill {
+  border: none;
+  background: transparent;
+  color: var(--fg2);
+  font-size: 10px;
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.range-pill:hover { color: var(--fg); }
+.range-pill.active {
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.period-sum-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 10px 0;
+}
+.trend-wrap {
+  padding: 7px 10px 5px;
+  border-bottom: 1px solid var(--bd);
+}
+.trend-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 10px;
+  color: var(--fg2);
+  margin-bottom: 5px;
+}
+.trend-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 58px;
+}
+.trend-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.trend-bar-wrap {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.trend-bar {
+  width: 100%;
+  max-width: 24px;
+  border-radius: 3px 3px 0 0;
+  background: #3b82f6;
+  min-height: 2px;
+}
+.trend-bar.zero {
+  background: rgba(128, 128, 128, 0.22);
+}
+.trend-lbl {
+  font-size: 8.5px;
+  line-height: 1;
+  height: 10px;
+  color: var(--fg2);
+  white-space: nowrap;
+}
+
+/* Session model quick chips in Settings */
+.session-models {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+.sess-model-lbl {
+  font-size: 10px;
+  color: var(--fg2);
+  white-space: nowrap;
+}
+.sess-model-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.sess-model-chip {
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--bd);
+  background: var(--surface-subtle);
+  color: var(--fg2);
+  font-size: 9.5px;
+  cursor: pointer;
+}
+.sess-model-chip:hover { color: var(--fg); border-color: #3b82f6; }
+.sess-model-chip.active {
+  border-color: #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
+  color: #2563eb;
+  font-weight: 600;
+}
+[data-theme="dark"] .sess-model-chip.active { color: #60a5fa; }
+
+/* Diagnostics card */
+.diag-card { padding: 6px 10px; }
+.diag-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--fg2);
+}
+.diag-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.diag-ok .diag-dot { background: #10b981; }
+.diag-ok span:nth-child(2) { color: #059669; font-weight: 500; }
+[data-theme="dark"] .diag-ok span:nth-child(2) { color: #34d399; }
+.diag-warn .diag-dot { background: #f59e0b; }
+.diag-warn span:nth-child(2) { color: #b45309; font-weight: 500; }
+[data-theme="dark"] .diag-warn span:nth-child(2) { color: #fbbf24; }
+.diag-time { margin-left: auto; font-size: 10px; color: var(--fg2); }
+.diag-hint { margin-top: 3px; font-size: 10px; color: var(--fg2); }
+
+/* Wide-screen two-column layout (global view) */
+.nav-tabs.wide-mode {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (min-width: 920px) {
+  #app {
+    max-width: 1200px;
+    padding: 10px 14px 12px;
+  }
+  .wide-grid {
+    display: grid;
+    grid-template-columns: minmax(340px, 410px) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .wide-left .panel-card:last-child { margin-bottom: 0; }
+}
 
 /* Narrow sidebar responsive adjustments */
 @media (max-width: 340px) {

@@ -164,22 +164,32 @@ describe('formatters & normalizePrefs', () => {
 });
 
 describe('PanelStore surface locking & refresh settings', () => {
-  it('auto-locks conversation on aux_pane surface unless overridden', () => {
-    const store = new PanelStore();
-    const snap = makeSnapshot({ conversationId: 'conv-a', refreshIntervalMs: 1500 });
-    const res = store.onSnapshot(snap, true, 1000);
-    assert.equal(res.pollingChanged, true);
-    assert.equal(store.refreshIntervalMs, 1500);
-    assert.equal(store.selectedConvId, 'conv-a');
-    assert.equal(store.autoLockedConv, true);
+  it('defaults to auto-follow on aux_pane and only auto-locks when lockSidePaneConv is enabled', () => {
+    const storeDefault = new PanelStore();
+    const snapDefault = makeSnapshot({ conversationId: 'conv-a', refreshIntervalMs: 1500 });
+    const resDefault = storeDefault.onSnapshot(snapDefault, true, 1000);
+    assert.equal(resDefault.pollingChanged, true);
+    assert.equal(storeDefault.refreshIntervalMs, 1500);
+    assert.equal(storeDefault.selectedConvId, '');
+    assert.equal(storeDefault.autoLockedConv, false);
 
-    store.selectConversation('');
-    assert.equal(store.userChoseConvMode, true);
-    assert.equal(store.autoLockedConv, false);
-    assert.equal(store.selectedConvId, '');
+    const storeLocked = new PanelStore();
+    const snapLocked = makeSnapshot({
+      conversationId: 'conv-a',
+      refreshIntervalMs: 1500,
+      uiPreferences: { lockSidePaneConv: true },
+    });
+    storeLocked.onSnapshot(snapLocked, true, 1000);
+    assert.equal(storeLocked.selectedConvId, 'conv-a');
+    assert.equal(storeLocked.autoLockedConv, true);
 
-    store.onSnapshot(makeSnapshot({ conversationId: 'conv-b' }), true, 2000);
-    assert.equal(store.selectedConvId, '');
+    storeLocked.selectConversation('');
+    assert.equal(storeLocked.userChoseConvMode, true);
+    assert.equal(storeLocked.autoLockedConv, false);
+    assert.equal(storeLocked.selectedConvId, '');
+
+    storeLocked.onSnapshot(makeSnapshot({ conversationId: 'conv-b' }), true, 2000);
+    assert.equal(storeLocked.selectedConvId, '');
   });
 
   it('stays in auto-follow mode on global surface', () => {
@@ -378,5 +388,61 @@ describe('pure view rendering', () => {
     const csv = buildStepsCsv(snap);
     assert.match(csv, /^seq,kind,createdAt,model/);
     assert.equal(csv.split('\n').length, 21);
+    const csvTurnOnly = buildStepsCsv(snap, true);
+    assert.equal(csvTurnOnly.split('\n').length, 3);
+  });
+
+  it('keeps auto online FX unlocked when editing model price without touching rate', () => {
+    const store = new PanelStore();
+    const snap = makeSnapshot({ rateSource: 'online', usdToCny: 6.72 });
+    store.populatePricingDraft(snap);
+    store.updatePricingDraftField('inputPerM', '2.0');
+    const res = store.validateAndBuildSavePricingPayload();
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.payload.customRate, false);
+    }
+
+    // Explicitly editing FX sets customRate=true
+    store.updatePricingDraftField('usdToCny', '7.05');
+    const resCustom = store.validateAndBuildSavePricingPayload();
+    assert.equal(resCustom.ok, true);
+    if (resCustom.ok) {
+      assert.equal(resCustom.payload.customRate, true);
+    }
+  });
+
+  it('renders wide dual-column layout, pending first step, tier marks, and zero native title attrs', () => {
+    const store = new PanelStore();
+    store.setWideLayout(true);
+    const snap = makeSnapshot({
+      model: 'unknown',
+      steps: 0,
+      parentConversationId: 'parent-1',
+      parentTitle: '主会话',
+      subagents: [
+        { id: 'sa-1', title: '研究子代理', model: 'gemini-4-neon', steps: 5, tokens: 12000, costCny: 0.4, inCurrentTurn: true, isRunning: false },
+      ],
+      periodStats: {
+        range: '7d',
+        label: '近7日',
+        costCny: 12.3,
+        tokens: 500000,
+        conversations: 2,
+        breakdown: [{ id: 'conv-1', title: '架构审查讨论', costCny: 12.3, tokens: 500000, steps: 25, subagentCount: 1, costSharePct: 100 }],
+        dailyTrend: [{ date: '12-29', isoDate: '2026-12-29', costCny: 12.3, tokens: 500000, steps: 25 }],
+      },
+    });
+    store.setStatsRange('7d');
+    store.detailTab = 'today';
+    store.onSnapshot(snap, false, 0);
+    const html = renderMainContentHtml(snap, store, 0);
+    assert.match(html, /wide-grid/);
+    assert.match(html, /等待首步/);
+    assert.doesNotMatch(html, /默认价/);
+    assert.match(html, /subagent-banner/);
+    assert.match(html, /tier-mark/);
+    assert.match(html, /trend-chart/);
+    assert.doesNotMatch(html, /\stitle="/);
   });
 });
